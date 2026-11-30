@@ -8,9 +8,9 @@ import { useToast } from "./ToastContext";
 export default function TokenBalancesModal({ isOpen, onClose, walletAddress, currentUser = null }) {
   const toast = useToast();
   const [balances, setBalances] = useState({
-    USDC: "0.00",
-    ETH: "0.00",
-    LINK: "0.00",
+    mUSD: "0.00",
+    mEUR: "0.00",
+    mJPY: "0.00",
   });
   const [ethBalance, setEthBalance] = useState("0.0000");
   const [chainId, setChainId] = useState(SEPOLIA_CHAIN_ID);
@@ -23,7 +23,7 @@ export default function TokenBalancesModal({ isOpen, onClose, walletAddress, cur
   const fetchAllBalances = useCallback(async () => {
     if (!effectiveAddress) {
       setEthBalance("0.0000");
-      setBalances({ USDC: "0.00", ETH: "0.00", LINK: "0.00" });
+      setBalances({ mUSD: "0.00", mEUR: "0.00", mJPY: "0.00" });
       return;
     }
     setLoading(true);
@@ -247,12 +247,17 @@ export default function TokenBalancesModal({ isOpen, onClose, walletAddress, cur
                 className="p-4 rounded-2xl bg-slate-50/80 border border-slate-200/80 hover:border-blue-300 transition flex flex-col justify-between space-y-3"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     <TokenIcon symbol={t.symbol} size="w-6 h-6" />
-                    <span className="font-extrabold text-xs text-[#0B192C]">{t.symbol}</span>
+                    <div className="min-w-0">
+                      <span className="font-extrabold text-xs text-[#0B192C] block">{t.symbol}</span>
+                      <span className="text-[10px] text-slate-500 font-semibold block truncate">
+                        {t.displayAlias}
+                      </span>
+                    </div>
                   </div>
-                  <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-600 text-[9px] font-extrabold uppercase">
-                    MOCK
+                  <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[9px] font-extrabold uppercase shrink-0">
+                    MOCK ERC-20
                   </span>
                 </div>
 
@@ -338,8 +343,8 @@ export default function TokenBalancesModal({ isOpen, onClose, walletAddress, cur
           </div>
         </div>
 
-        <p className="text-[10px] text-slate-400 text-center italic">
-          Simulasi akademik. Token USDC, ETH, dan LINK di sini adalah mock token ERC-20 di Sepolia Testnet, bukan aset bernilai nyata.
+        <p className="text-[10px] text-slate-500 text-center">
+          Simulasi akademik Sepolia Testnet. Token mUSD (USDC Mock), mEUR (ETH Mock), dan mJPY (LINK Mock) adalah aset ERC-20 simulasi dan bukan kripto mainnet. ETH Mock (mEUR) bukan Sepolia gas ETH.
         </p>
       </div>
     </div>

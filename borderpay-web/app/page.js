@@ -3,10 +3,16 @@ import { useState, useEffect, useCallback } from "react";
 import { ethers } from "ethers";
 import {
   SEPOLIA_CHAIN_ID,
+  SEPOLIA_CHAIN_ID_DECIMAL,
+  SEPOLIA_RPC_URL,
   TOKENS,
   CONTRACT_ADDRESSES,
   SWAP_ABI,
+  V3_GATEWAY_ABI,
   ERC20_ABI,
+  findTokenByAddress,
+  findTokenBySymbol,
+  isV3GatewayConfigured,
 } from "../constants/contracts";
 import TopNavbar from "../components/TopNavbar";
 import OceanBackdrop from "../components/OceanBackdrop";
@@ -24,17 +30,34 @@ import OnboardingGuideModal from "../components/OnboardingGuideModal";
 import TransactionReceiptModal from "../components/TransactionReceiptModal";
 import { useToast } from "../components/ToastContext";
 import { getActiveSession, findUserByAddress, logoutUser } from "../lib/auth";
-import { computeInvoiceChecksum } from "../lib/invoiceIntegrity";
-import { saveLocalInvoice, getLocalInvoices } from "../lib/invoiceStore";
-import { formatRelativeTimeId } from "../lib/activityUtils";
+import {
+  buildV3MetadataDigest,
+  encodeV3OnChainMetadataRef,
+} from "../lib/invoiceIntegrity";
+import {
+  saveLocalInvoice,
+  getLocalInvoices,
+  buildImmutableInvoiceSnapshot,
+} from "../lib/invoiceStore";
+import {
+  FEE_POLICY_VERSION,
+  DEFAULT_MOCK_CONTRACT_RATES,
+  buildAllLockedQuotes,
+  parseTokenUnitsStrict,
+  formatWeiAmount,
+  computeGasCostWei,
+  formatEthGasWei,
+} from "../lib/feePolicy";
+import {
+  formatRelativeTimeId,
+  buildBorderPayV3PaymentLink,
+} from "../lib/activityUtils";
 
 const EMPTY_BALANCES = {
-  USDC: "0.00",
-  ETH: "0.00",
-  LINK: "0.00",
+  mUSD: "0.00",
+  mEUR: "0.00",
+  mJPY: "0.00",
 };
-
-const SEPOLIA_RPC_URL = "https://ethereum-sepolia-rpc.publicnode.com";
 
 export default function Home() {
   const toast = useToast();
@@ -55,10 +78,18 @@ export default function Home() {
   const [amount, setAmount] = useState("250.00");
   const [expiryMinutes, setExpiryMinutes] = useState("15");
   const [memo, setMemo] = useState("Pembayaran pesanan #A-024");
-  const [paymentLink, setPaymentLink] = useState("");
-  const [orderIdDisplay, setOrderIdDisplay] = useState("");
-  const [deadlineDisplay, setDeadlineDisplay] = useState(0);
-  const [timeRemaining, setTimeRemaining] = useState(15 * 60);
+
+  const [issuedInvoice, setIssuedInvoice] = useState(null);
+  const [isRegistering, setIsRegistering] = useState(false);
+  const [registrationError, setRegistrationError] = useState("");
+  const [registrationGasEstimate, setRegistrationGasEstimate] = useState({
+    status: "IDLE",
+    gasCostEth: "",
+    gasUnits: "",
+    reason: "",
+  });
+  const [previewQuotes, setPreviewQuotes] = useState([]);
+  const [timeRemaining, setTimeRemaining] = useState(0);
 
   const [isAssetModalOpen, setIsAssetModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -89,7 +120,7 @@ export default function Home() {
         setReceiver(session.address);
         if (session.storeName) setMerchantName(session.storeName);
         if (session.preferredCurrency) {
-          const found = TOKENS.find((t) => t.symbol === session.preferredCurrency);
+          const found = findTokenBySymbol(session.preferredCurrency);
           if (found) setTokenOut(found.address);
         }
       } else if (typeof window !== "undefined" && sessionStorage.getItem("borderpay_guest_mode") === "1") {
@@ -101,7 +132,7 @@ export default function Home() {
         if (savedPrefs) {
           const parsed = JSON.parse(savedPrefs);
           if (parsed.defaultToken) {
-            const found = TOKENS.find((t) => t.symbol === parsed.defaultToken);
+            const found = findTokenBySymbol(parsed.defaultToken);
             if (found) setTokenOut(found.address);
           }
           if (typeof parsed.reducedMotion === "boolean") {
@@ -226,13 +257,177 @@ export default function Home() {
 
   const handleRecreateInvoice = (inv) => {
     if (inv.receiver) setReceiver(inv.receiver);
-    if (inv.amount) setAmount(inv.amount);
+    if (inv.exactAmountOut || inv.amount) setAmount(inv.exactAmountOut || inv.amount);
     if (inv.tokenOut) setTokenOut(inv.tokenOut);
     if (inv.memo) setMemo(inv.memo);
-    setPaymentLink("");
+    if (inv.merchantName) setMerchantName(inv.merchantName);
+    setIssuedInvoice(null);
+    setRegistrationError("");
     setActiveTab("terminal");
-    toast.info("Data Invoice Dimuat", "Sesuaikan lalu klik Generate QR untuk membuat ulang.");
+    toast.info("Data Invoice Dimuat", "Sesuaikan lalu daftarkan ulang di Sepolia V3.");
   };
+
+  const isV3Configured = isV3GatewayConfigured();
+  const isSepoliaNetwork =
+    Boolean(walletAddress) && chainId.toLowerCase() === SEPOLIA_CHAIN_ID.toLowerCase();
+
+  // Compute live preview quotes + pre-signature Sepolia registration gas estimate
+  useEffect(() => {
+    let active = true;
+    const refreshDraftPreview = async () => {
+      try {
+        const exactOutWei = parseTokenUnitsStrict(amount);
+        if (exactOutWei > parseTokenUnitsStrict("10000")) {
+          if (active) setPreviewQuotes([]);
+          return;
+        }
+
+        if (isV3Configured) {
+          try {
+            const rpc = new ethers.JsonRpcProvider(SEPOLIA_RPC_URL);
+            const v3Read = new ethers.Contract(
+              CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+              V3_GATEWAY_ABI,
+              rpc
+            );
+            const [tokAddrs, structs] = await v3Read.previewRegistrationQuotes(
+              tokenOut,
+              exactOutWei
+            );
+            if (active) {
+              const mapped = tokAddrs
+                .map((addr, idx) => ({
+                  tokenInAddress: addr,
+                  isSameToken: addr.toLowerCase() === tokenOut.toLowerCase(),
+                  principalInWei: structs[idx].principalIn.toString(),
+                  platformFeeWei: structs[idx].platformFee.toString(),
+                  totalDebitWei: structs[idx].totalDebit.toString(),
+                  lockedRate: structs[idx].lockedRate.toString(),
+                  feeRateToUsd: structs[idx].feeRateToUsd.toString(),
+                  available: Boolean(structs[idx].available),
+                }))
+                .filter((q) => q.available);
+              setPreviewQuotes(mapped);
+            }
+          } catch {
+            // Fallback cleanly to deterministic baseline rate preview while V3 RPC unavailable
+            const offline = buildAllLockedQuotes({
+              tokens: TOKENS,
+              tokenOutAddress: tokenOut,
+              exactAmountOutWei: exactOutWei,
+              rateMap: DEFAULT_MOCK_CONTRACT_RATES,
+            });
+            if (active) setPreviewQuotes(Object.values(offline.quotesByToken));
+          }
+        } else {
+          const offline = buildAllLockedQuotes({
+            tokens: TOKENS,
+            tokenOutAddress: tokenOut,
+            exactAmountOutWei: exactOutWei,
+            rateMap: DEFAULT_MOCK_CONTRACT_RATES,
+          });
+          if (active) setPreviewQuotes(Object.values(offline.quotesByToken));
+        }
+
+        if (!isV3Configured) {
+          if (active) {
+            setRegistrationGasEstimate({
+              status: "UNAVAILABLE",
+              gasCostEth: "",
+              gasUnits: "",
+              reason: "Gateway V3 belum dikonfigurasi",
+            });
+          }
+          return;
+        }
+        if (!walletAddress || !isSepoliaNetwork) {
+          if (active) {
+            setRegistrationGasEstimate({
+              status: "UNAVAILABLE",
+              gasCostEth: "",
+              gasUnits: "",
+              reason: "Hubungkan wallet Sepolia untuk estimasi gas",
+            });
+          }
+          return;
+        }
+        const targetReceiver = receiver || walletAddress;
+        if (!ethers.isAddress(targetReceiver)) {
+          return;
+        }
+        if (targetReceiver.toLowerCase() !== walletAddress.toLowerCase()) {
+          if (active) {
+            setRegistrationGasEstimate({
+              status: "UNAVAILABLE",
+              gasCostEth: "",
+              gasUnits: "",
+              reason: "Estimasi membutuhkan wallet penerima / registrar resmi",
+            });
+          }
+          return;
+        }
+
+        if (active) {
+          setRegistrationGasEstimate((p) => ({ ...p, status: "ESTIMATING" }));
+        }
+        const browserProvider = new ethers.BrowserProvider(window.ethereum);
+        const signer = await browserProvider.getSigner();
+        const v3Signer = new ethers.Contract(
+          CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+          V3_GATEWAY_ABI,
+          signer
+        );
+        const feeData = await browserProvider.getFeeData();
+        const gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
+        const dummyOrder = ethers.id(`EST-${Date.now()}`);
+        const dummyDeadline = Math.floor(Date.now() / 1000) + (parseInt(expiryMinutes, 10) || 15) * 60;
+        const metaRef = encodeV3OnChainMetadataRef({ memo, merchantName });
+
+        const units = await v3Signer.registerInvoice.estimateGas(
+          dummyOrder,
+          targetReceiver,
+          tokenOut,
+          exactOutWei,
+          dummyDeadline,
+          metaRef
+        );
+        const costWei = computeGasCostWei(units, gasPrice);
+        if (active) {
+          setRegistrationGasEstimate({
+            status: costWei > 0n ? "READY" : "UNAVAILABLE",
+            gasCostEth: formatEthGasWei(costWei, 6),
+            gasUnits: units.toString(),
+            reason: costWei > 0n ? "" : "Estimasi gas tidak tersedia",
+          });
+        }
+      } catch {
+        if (active) {
+          setPreviewQuotes([]);
+          setRegistrationGasEstimate({
+            status: "UNAVAILABLE",
+            gasCostEth: "",
+            gasUnits: "",
+            reason: "Tidak dapat mengestimasi gas saat ini",
+          });
+        }
+      }
+    };
+
+    refreshDraftPreview();
+    return () => {
+      active = false;
+    };
+  }, [
+    amount,
+    tokenOut,
+    receiver,
+    memo,
+    merchantName,
+    expiryMinutes,
+    walletAddress,
+    isSepoliaNetwork,
+    isV3Configured,
+  ]);
 
   const fetchLiveBalances = useCallback(async () => {
     if (!effectiveAddress) {
@@ -291,70 +486,178 @@ export default function Home() {
     };
   }, [fetchLiveBalances]);
 
-  const generateInvoice = (e) => {
+  const generateInvoice = async (e) => {
     if (e) e.preventDefault();
-    const targetReceiver = receiver || walletAddress || currentUser?.address || "";
-    if (!ethers.isAddress(targetReceiver)) {
-      toast.error(
-        "Alamat Penerima Diperlukan",
-        "Masukkan alamat wallet 0x (42 karakter) atau hubungkan wallet Anda."
-      );
+    setRegistrationError("");
+
+    if (!isV3Configured) {
+      const msg =
+        "Kontrak CoinSwapPaymentV3 belum dikonfigurasi (NEXT_PUBLIC_V3_CONTRACT_ADDRESS).";
+      setRegistrationError(msg);
+      toast.error("Gateway V3 Belum Siap", msg);
       return;
     }
 
-    const rawId = `BP-${Date.now()}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-    const orderIdHash = ethers.id(rawId);
-    const deadline = Math.floor(Date.now() / 1000) + parseInt(expiryMinutes) * 60;
+    if (!walletAddress || typeof window === "undefined" || !window.ethereum) {
+      toast.error("Wallet Diperlukan", "Hubungkan MetaMask untuk mendaftarkan invoice on-chain.");
+      return;
+    }
 
-    const checksum = computeInvoiceChecksum({
-      orderId: orderIdHash,
-      receiver: targetReceiver,
-      tokenOut,
-      amount,
-      deadline,
-    });
+    if (!isSepoliaNetwork) {
+      toast.error("Jaringan Salah", "Pindahkan MetaMask ke Ethereum Sepolia Testnet.");
+      return;
+    }
 
-    const baseUrl = typeof window !== "undefined" ? window.location.origin : "";
-    const params = new URLSearchParams({
-      orderId: orderIdHash,
-      receiver: targetReceiver,
-      tokenOut,
-      amount,
-      deadline: deadline.toString(),
-      memo: memo || "Pembayaran BorderPay",
-      merchant: merchantName || currentUser?.storeName || "",
-      checksum,
-    });
+    const targetReceiver = (receiver || walletAddress || "").trim();
+    if (!ethers.isAddress(targetReceiver)) {
+      toast.error("Alamat Penerima Tidak Valid", "Masukkan alamat wallet 0x yang valid.");
+      return;
+    }
 
-    const fullLink = `${baseUrl}/pay?${params.toString()}`;
-    setPaymentLink(fullLink);
-    setOrderIdDisplay(orderIdHash);
-    setDeadlineDisplay(deadline);
-    setTimeRemaining(parseInt(expiryMinutes) * 60);
+    let exactOutWei;
+    try {
+      exactOutWei = parseTokenUnitsStrict(amount);
+      if (exactOutWei > parseTokenUnitsStrict("10000")) {
+        throw new Error("Nominal mock maksimal adalah 10,000 token.");
+      }
+    } catch (err) {
+      setRegistrationError(err.message);
+      toast.error("Nominal Tidak Valid", err.message);
+      return;
+    }
 
-    const selTok =
-      TOKENS.find((t) => t.address.toLowerCase() === tokenOut.toLowerCase()) || TOKENS[0];
+    setIsRegistering(true);
+    try {
+      const provider = new ethers.BrowserProvider(window.ethereum);
+      const signer = await provider.getSigner();
+      const v3Gateway = new ethers.Contract(
+        CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+        V3_GATEWAY_ABI,
+        signer
+      );
 
-    saveLocalInvoice({
-      orderId: orderIdHash,
-      receiver: targetReceiver,
-      tokenOut,
-      tokenSymbol: selTok.symbol,
-      amount,
-      deadline,
-      memo: memo || "Pembayaran BorderPay",
-      link: fullLink,
-    });
-    refreshLocalInvoices();
+      const rawOrderKey = `BP3-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+      const orderIdHash = ethers.id(rawOrderKey);
+      const durationSec = Math.max(60, (parseInt(expiryMinutes, 10) || 15) * 60);
+      const deadline = Math.floor(Date.now() / 1000) + durationSec;
+      const metaRef = encodeV3OnChainMetadataRef({ memo, merchantName });
 
-    toast.success("QR Invoice Dibuat", `${amount} ${selTok.symbol}`);
+      toast.info("Konfirmasi Wallet", "Menunggu tanda tangan registrasi invoice di MetaMask...");
+      const regTx = await v3Gateway.registerInvoice(
+        orderIdHash,
+        targetReceiver,
+        tokenOut,
+        exactOutWei,
+        deadline,
+        metaRef
+      );
+
+      toast.info("Transaksi Terkirim", "Menunggu konfirmasi blok Sepolia V3...");
+      const receipt = await regTx.wait();
+      if (receipt.status !== 1) {
+        throw new Error("Transaksi registrasi invoice gagal dikonfirmasi di blockchain.");
+      }
+
+      const [invData, quotesTuple] = await Promise.all([
+        v3Gateway.getInvoice(orderIdHash),
+        v3Gateway.getLockedQuotesForInvoice(orderIdHash),
+      ]);
+
+      const [tokAddrs, quoteStructs] = quotesTuple;
+      const lockedQuotesMap = {};
+      const supportedTokens = [];
+      for (let i = 0; i < tokAddrs.length; i++) {
+        const lower = tokAddrs[i].toLowerCase();
+        lockedQuotesMap[lower] = {
+          tokenInAddress: tokAddrs[i],
+          isSameToken: lower === tokenOut.toLowerCase(),
+          principalInWei: quoteStructs[i].principalIn.toString(),
+          platformFeeWei: quoteStructs[i].platformFee.toString(),
+          totalDebitWei: quoteStructs[i].totalDebit.toString(),
+          lockedRate: quoteStructs[i].lockedRate.toString(),
+          feeRateToUsd: quoteStructs[i].feeRateToUsd.toString(),
+          available: Boolean(quoteStructs[i].available),
+        };
+        if (quoteStructs[i].available) supportedTokens.push(tokAddrs[i]);
+      }
+
+      const origin = typeof window !== "undefined" ? window.location.origin : "";
+      const fullLink = buildBorderPayV3PaymentLink({
+        origin,
+        orderId: orderIdHash,
+        chainId: SEPOLIA_CHAIN_ID_DECIMAL,
+        contractAddress: CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+        merchantName,
+      });
+
+      const selTok = findTokenByAddress(tokenOut);
+      const digest = buildV3MetadataDigest({
+        orderId: orderIdHash,
+        chainId: SEPOLIA_CHAIN_ID_DECIMAL,
+        contractAddress: CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+        receiver: invData.receiver,
+        tokenOut: invData.tokenOut,
+        exactAmountOutWei: invData.exactAmountOut.toString(),
+        deadline: Number(invData.deadline),
+        feePolicyVersion: FEE_POLICY_VERSION,
+        memo,
+        merchantName,
+      });
+
+      const formattedExactOut = formatWeiAmount(invData.exactAmountOut, {
+        maxFractionDigits: 6,
+        minFractionDigits: 2,
+        groupThousands: false,
+      });
+
+      const snapshot = buildImmutableInvoiceSnapshot({
+        version: 3,
+        orderId: orderIdHash,
+        chainId: SEPOLIA_CHAIN_ID_DECIMAL,
+        contractAddress: CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+        receiver: invData.receiver,
+        tokenOut: invData.tokenOut,
+        tokenOutSymbol: selTok.symbol,
+        exactAmountOut: formattedExactOut,
+        exactAmountOutWei: invData.exactAmountOut.toString(),
+        createdAt: Number(invData.createdAt),
+        deadline: Number(invData.deadline),
+        feePolicyVersion: FEE_POLICY_VERSION,
+        memo: memo || "Pembayaran BorderPay V3",
+        merchantName: merchantName || currentUser?.storeName || "",
+        supportedInputTokens: supportedTokens,
+        lockedQuotes: lockedQuotesMap,
+        integrityDigest: digest,
+        registrationTxHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        status: "ACTIVE",
+        link: fullLink,
+      });
+
+      setIssuedInvoice(snapshot);
+      setTimeRemaining(Math.max(0, Number(invData.deadline) - Math.floor(Date.now() / 1000)));
+      saveLocalInvoice(snapshot);
+      refreshLocalInvoices();
+      toast.success("Invoice V3 Terkunci!", `${formattedExactOut} ${selTok.symbol} terdaftar di Sepolia.`);
+    } catch (err) {
+      const msg =
+        err.reason ||
+        err.shortMessage ||
+        err.message ||
+        "Gagal mendaftarkan invoice ke CoinSwapPaymentV3.";
+      setRegistrationError(msg);
+      toast.error("Registrasi Invoice Gagal", msg);
+    } finally {
+      setIsRegistering(false);
+    }
   };
 
+  const issuedDeadline = issuedInvoice?.deadline || 0;
   useEffect(() => {
-    if (!deadlineDisplay) return;
+    if (!issuedDeadline) return;
     const interval = setInterval(() => {
       const now = Math.floor(Date.now() / 1000);
-      const diff = deadlineDisplay - now;
+      const diff = issuedDeadline - now;
       if (diff <= 0) {
         setTimeRemaining(0);
         clearInterval(interval);
@@ -363,7 +666,7 @@ export default function Home() {
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [deadlineDisplay]);
+  }, [issuedDeadline]);
 
   const fetchOnChainHistory = useCallback(async () => {
     await Promise.resolve();
@@ -371,27 +674,34 @@ export default function Home() {
     setHistoryError("");
     try {
       const provider = new ethers.JsonRpcProvider(SEPOLIA_RPC_URL);
-      const contract = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, provider);
-
       const currentBlock = await provider.getBlockNumber();
-      let events = await contract.queryFilter(
-        "PaymentProcessed",
-        Math.max(0, currentBlock - 45000),
-        currentBlock
-      );
+      const fromBlock = Math.max(0, currentBlock - 45000);
 
-      if ((!events || events.length === 0) && currentBlock > 45000) {
-        events = await contract.queryFilter(
-          "PaymentProcessed",
-          Math.max(0, currentBlock - 95000),
-          Math.max(0, currentBlock - 45001)
+      const v2Contract = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, provider);
+      const queries = [v2Contract.queryFilter("PaymentProcessed", fromBlock, currentBlock)];
+
+      let v3Contract = null;
+      if (isV3GatewayConfigured()) {
+        v3Contract = new ethers.Contract(
+          CONTRACT_ADDRESSES.CoinSwapPaymentV3,
+          V3_GATEWAY_ABI,
+          provider
         );
+        queries.push(v3Contract.queryFilter("InvoiceSettled", fromBlock, currentBlock));
       }
 
-      if (events && events.length > 0) {
-        const sortedEvents = [...events].reverse();
+      const [v2Result, v3Result] = await Promise.allSettled(queries);
+      const v2Events = v2Result?.status === "fulfilled" ? v2Result.value : [];
+      const v3Events = v3Result?.status === "fulfilled" ? v3Result.value : [];
+
+      const allRaw = [
+        ...v3Events.map((ev) => ({ ev, kind: "V3" })),
+        ...v2Events.map((ev) => ({ ev, kind: "V2" })),
+      ].sort((a, b) => Number(b.ev.blockNumber) - Number(a.ev.blockNumber));
+
+      if (allRaw.length > 0) {
         const blockTimestampMap = {};
-        const uniqueBlocks = [...new Set(sortedEvents.slice(0, 20).map((ev) => ev.blockNumber))];
+        const uniqueBlocks = [...new Set(allRaw.slice(0, 25).map((entry) => entry.ev.blockNumber))];
         await Promise.allSettled(
           uniqueBlocks.map(async (blkNum) => {
             const blk = await provider.getBlock(blkNum);
@@ -401,35 +711,50 @@ export default function Home() {
           })
         );
 
-        const formatted = sortedEvents.map((ev) => {
-          const tIn =
-            TOKENS.find((t) => t.address.toLowerCase() === ev.args.tokenIn.toLowerCase())?.symbol ||
-            "TOKEN";
-          const tOut =
-            TOKENS.find((t) => t.address.toLowerCase() === ev.args.tokenOut.toLowerCase())?.symbol ||
-            "TOKEN";
+        const formatted = allRaw.map(({ ev, kind }) => {
+          const isV3 = kind === "V3";
+          const tInAddr = ev.args.tokenIn;
+          const tOutAddr = ev.args.tokenOut;
+          const tIn = findTokenByAddress(tInAddr)?.symbol || "TOKEN";
+          const tOut = findTokenByAddress(tOutAddr)?.symbol || "TOKEN";
           const isSwap = tIn !== tOut;
-          const tsMs = blockTimestampMap[ev.blockNumber] || 0;
+          const tsMs = isV3 && ev.args.timestamp
+            ? Number(ev.args.timestamp) * 1000
+            : blockTimestampMap[ev.blockNumber] || 0;
+
+          const amountInWei = isV3 ? ev.args.totalDebit : ev.args.amountIn;
+          const amountOutWei = isV3 ? ev.args.exactAmountOut : ev.args.amountOut;
+          const principalWei = isV3 ? ev.args.principalIn : ev.args.amountIn;
+          const feeWei = isV3 ? ev.args.platformFee : 0n;
+
           return {
             id: `${ev.transactionHash}-${ev.index ?? 0}`,
+            version: isV3 ? 3 : 2,
+            protocolVersion: isV3 ? "V3" : "V2",
+            contractAddress: isV3
+              ? CONTRACT_ADDRESSES.CoinSwapPaymentV3
+              : CONTRACT_ADDRESSES.CoinSwapPayment,
             timestamp: tsMs,
             time: tsMs ? formatRelativeTimeId(tsMs) : `Blok #${ev.blockNumber}`,
             type: isSwap ? "Swap" : "Transfer",
             txHash: ev.transactionHash,
             orderId: ev.args.orderId,
-            sender: ev.args.sender,
+            sender: isV3 ? ev.args.payer : ev.args.sender,
             receiver: ev.args.receiver,
+            tokenInAddress: tInAddr,
+            tokenOutAddress: tOutAddr,
             tokenInSymbol: tIn,
             tokenOutSymbol: tOut,
             pair: isSwap ? `${tIn}/${tOut}` : tIn,
-            amountIn: parseFloat(ethers.formatUnits(ev.args.amountIn, 18)).toLocaleString("en-US", {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 3,
-            }),
-            amountOut: parseFloat(ethers.formatUnits(ev.args.amountOut, 18)).toLocaleString("en-US", {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 3,
-            }),
+            principalIn: isV3 ? formatWeiAmount(principalWei, { maxFractionDigits: 4 }) : "",
+            platformFeeWei: isV3 ? feeWei.toString() : "0",
+            platformFeeFormatted: isV3
+              ? formatWeiAmount(feeWei, { maxFractionDigits: 6 })
+              : "",
+            platformFee: isV3 ? formatWeiAmount(feeWei, { maxFractionDigits: 6 }) : "",
+            feePolicyVersion: isV3 ? FEE_POLICY_VERSION : "",
+            amountIn: formatWeiAmount(amountInWei, { maxFractionDigits: 4 }),
+            amountOut: formatWeiAmount(amountOutWei, { maxFractionDigits: 4 }),
             blockNumber: ev.blockNumber,
           };
         });
@@ -461,14 +786,18 @@ export default function Home() {
   };
 
   const copyPaymentLink = () => {
-    if (!paymentLink) return;
-    navigator.clipboard.writeText(paymentLink);
+    if (!issuedInvoice?.link) return;
+    navigator.clipboard.writeText(issuedInvoice.link);
     setCopiedLink(true);
-    toast.info("Link Tersalin", "Link invoice disalin ke clipboard.");
+    toast.info("Link Tersalin", "Link invoice terkunci V3 disalin ke clipboard.");
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
   const downloadQrCode = () => {
+    if (!issuedInvoice) {
+      toast.error("QR Belum Terdaftar", "Daftarkan invoice di Sepolia V3 terlebih dahulu.");
+      return;
+    }
     const svg = document.getElementById("borderpay-qr-code");
     if (!svg) return;
     const svgData = new XMLSerializer().serializeToString(svg);
@@ -480,7 +809,7 @@ export default function Home() {
     img.onload = () => {
       const qrSize = 360;
       canvas.width = qrSize + 80;
-      canvas.height = qrSize + 150;
+      canvas.height = qrSize + 170;
 
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -491,24 +820,31 @@ export default function Home() {
 
       ctx.fillStyle = "#0B192C";
       ctx.font = "bold 20px sans-serif";
-      ctx.fillText("BorderPay QR Invoice", 40, 52);
+      ctx.fillText("BorderPay V3 Locked QR Invoice", 40, 52);
 
-      const selTok =
-        TOKENS.find((t) => t.address.toLowerCase() === tokenOut.toLowerCase()) || TOKENS[0];
+      const snapshotTok = findTokenByAddress(issuedInvoice.tokenOut);
       ctx.fillStyle = "#1951FC";
       ctx.font = "bold 15px sans-serif";
-      ctx.fillText(`Total: ${amount} ${selTok.symbol}`, 40, 78);
+      ctx.fillText(
+        `Total Bersih: ${issuedInvoice.exactAmountOut} ${snapshotTok.symbol} (${snapshotTok.displayAlias})`,
+        40,
+        78
+      );
+
+      ctx.fillStyle = "#475569";
+      ctx.font = "12px monospace";
+      ctx.fillText(`Order: ${issuedInvoice.orderId.slice(0, 18)}...`, 40, 98);
 
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(img, 40, 102, qrSize, qrSize);
+      ctx.drawImage(img, 40, 114, qrSize, qrSize);
       URL.revokeObjectURL(url);
 
       const pngFile = canvas.toDataURL("image/png");
       const downloadLink = document.createElement("a");
-      downloadLink.download = `BorderPay-QR-${(orderIdDisplay || "INV").slice(0, 8)}.png`;
+      downloadLink.download = `BorderPay-V3-QR-${issuedInvoice.orderId.slice(0, 10)}.png`;
       downloadLink.href = pngFile;
       downloadLink.click();
-      toast.success("QR Diunduh", "File gambar PNG siap dibagikan.");
+      toast.success("QR Terkunci Diunduh", "Gambar PNG membaca snapshot invoice yang terdaftar.");
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -523,17 +859,20 @@ export default function Home() {
       return;
     }
     const headers = [
+      "Protocol Version",
       "Tx Hash",
       "Order ID",
       "Block Number",
       "Sender",
       "Receiver",
       "Token In",
-      "Amount In",
+      "Amount Paid (Total)",
+      "Platform Fee",
       "Token Out",
-      "Amount Out",
+      "Amount Delivered",
     ];
     const rows = history.map((item) => [
+      item.protocolVersion || "V2",
       `"${item.txHash}"`,
       `"${item.orderId || ""}"`,
       item.blockNumber || "",
@@ -541,6 +880,7 @@ export default function Home() {
       `"${item.receiver || ""}"`,
       item.tokenInSymbol,
       item.amountIn,
+      item.platformFeeFormatted || "0",
       item.tokenOutSymbol,
       item.amountOut,
     ]);
@@ -569,7 +909,7 @@ export default function Home() {
             setReceiver(user.address);
             if (user.storeName) setMerchantName(user.storeName);
             if (user.preferredCurrency) {
-              const found = TOKENS.find((t) => t.symbol === user.preferredCurrency);
+              const found = findTokenBySymbol(user.preferredCurrency);
               if (found) setTokenOut(found.address);
             }
             toast.success("Login Berhasil", `Selamat datang, ${user.storeName || user.name}!`);
@@ -630,8 +970,13 @@ export default function Home() {
               setMerchantName={setMerchantName}
               onGenerate={generateInvoice}
               walletAddress={effectiveAddress}
-              paymentLink={paymentLink}
-              orderIdDisplay={orderIdDisplay}
+              isSepoliaNetwork={isSepoliaNetwork}
+              isV3Configured={isV3Configured}
+              isRegistering={isRegistering}
+              registrationError={registrationError}
+              registrationGasEstimate={registrationGasEstimate}
+              previewQuotes={previewQuotes}
+              issuedInvoice={issuedInvoice}
               timeRemaining={timeRemaining}
               formatTimer={formatTimer}
               downloadQrCode={downloadQrCode}
@@ -655,7 +1000,7 @@ export default function Home() {
               currentUser={currentUser}
               walletAddress={walletAddress}
               onDefaultTokenChange={(sym) => {
-                const found = TOKENS.find((t) => t.symbol === sym);
+                const found = findTokenBySymbol(sym);
                 if (found) setTokenOut(found.address);
               }}
               onUserUpdated={(user) => {
@@ -687,7 +1032,7 @@ export default function Home() {
               onOpenGuide={() => setIsGuideOpen(true)}
               onOpenReceipt={(tx) => setSelectedTx(tx)}
               onQuickCreateInvoice={(sym) => {
-                const found = TOKENS.find((t) => t.symbol === sym);
+                const found = findTokenBySymbol(sym);
                 if (found) setTokenOut(found.address);
                 setActiveTab("terminal");
               }}

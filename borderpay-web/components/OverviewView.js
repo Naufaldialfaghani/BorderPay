@@ -1,13 +1,20 @@
 "use client";
 import { useState } from "react";
-import { TOKENS } from "../constants/contracts";
+import { TOKENS, findTokenBySymbol } from "../constants/contracts";
 import {
   formatShortAddress,
   formatRelativeTimeId,
   isTxForAddress,
   summarizeInvoices,
   buildActivityBuckets,
+  aggregatePlatformFeesByToken,
 } from "../lib/activityUtils";
+import {
+  BUSINESS_PROJECTION_REFERENCE,
+  computeHypotheticalBusinessProjections,
+  SAME_TOKEN_FEE_USD_STR,
+  CROSS_TOKEN_FEE_USD_STR,
+} from "../lib/feePolicy";
 import {
   TokenIcon,
   IconCopy,
@@ -16,26 +23,26 @@ import {
 } from "./Icons";
 import { useToast } from "./ToastContext";
 
-const SIMULATED_RATES = {
-  "USDC->ETH": 0.0004,
-  "ETH->USDC": 2500,
-  "USDC->LINK": 0.0667,
-  "LINK->USDC": 15,
-  "ETH->LINK": 166.67,
-  "LINK->ETH": 0.006,
+const CONTRACT_BASELINE_RATES = {
+  "mUSD->mEUR": 0.92,
+  "mEUR->mUSD": 1.087,
+  "mUSD->mJPY": 150,
+  "mJPY->mUSD": 0.0067,
+  "mEUR->mJPY": 163,
+  "mJPY->mEUR": 0.0061,
 };
 
 const HERO_NODES = [
-  { symbol: "USDC", quoteTo: "ETH" },
-  { symbol: "ETH", quoteTo: "USDC" },
-  { symbol: "LINK", quoteTo: "USDC" },
+  { symbol: "mUSD", alias: "USDC Mock", quoteTo: "mEUR" },
+  { symbol: "mEUR", alias: "ETH Mock", quoteTo: "mUSD" },
+  { symbol: "mJPY", alias: "LINK Mock", quoteTo: "mUSD" },
 ];
 
 export default function OverviewView({
   walletAddress = "",
   effectiveAddress = "",
   currentUser = null,
-  tokenBalances = { USDC: "0.00", ETH: "0.00", LINK: "0.00" },
+  tokenBalances = { mUSD: "0.00", mEUR: "0.00", mJPY: "0.00" },
   ethBalance = "0.000",
   history = [],
   localInvoices = [],
@@ -55,10 +62,10 @@ export default function OverviewView({
   const [copiedHeroWallet, setCopiedHeroWallet] = useState(false);
   const [activeChartFilter, setActiveChartFilter] = useState("7d");
   const [swapInAmount, setSwapInAmount] = useState("100");
-  const [swapInSymbol, setSwapInSymbol] = useState("USDC");
-  const [swapOutSymbol, setSwapOutSymbol] = useState("ETH");
+  const [swapInSymbol, setSwapInSymbol] = useState("mUSD");
+  const [swapOutSymbol, setSwapOutSymbol] = useState("mEUR");
   const [swapRotated, setSwapRotated] = useState(false);
-  const [selectedHeroToken, setSelectedHeroToken] = useState("USDC");
+  const [selectedHeroToken, setSelectedHeroToken] = useState("mUSD");
   const [nowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   const activeAddress = effectiveAddress || walletAddress || currentUser?.address || "";
@@ -74,11 +81,11 @@ export default function OverviewView({
     setTimeout(() => setCopiedHeroWallet(false), 2000);
   };
 
-  // Interactive Swap Calculator estimation
+  // Contract mock rate preview (not live market price)
   const pairRate =
     swapInSymbol === swapOutSymbol
       ? 1
-      : SIMULATED_RATES[`${swapInSymbol}->${swapOutSymbol}`] || 1;
+      : CONTRACT_BASELINE_RATES[`${swapInSymbol}->${swapOutSymbol}`] || 1;
   const parsedIn = parseFloat(swapInAmount.replace(/,/g, "")) || 0;
   const computedOut = (parsedIn * pairRate).toLocaleString("en-US", {
     minimumFractionDigits: 2,
@@ -94,7 +101,7 @@ export default function OverviewView({
   const activeHeroNode =
     HERO_NODES.find((node) => node.symbol === selectedHeroToken) || HERO_NODES[0];
   const heroRate =
-    SIMULATED_RATES[`${activeHeroNode.symbol}->${activeHeroNode.quoteTo}`] || 1;
+    CONTRACT_BASELINE_RATES[`${activeHeroNode.symbol}->${activeHeroNode.quoteTo}`] || 1;
   const heroRateLabel = heroRate < 0.01 ? heroRate.toFixed(4) : heroRate;
   const heroBalance = tokenBalances?.[activeHeroNode.symbol] ?? "0.00";
 
@@ -110,6 +117,10 @@ export default function OverviewView({
     : history;
 
   const invoiceStats = summarizeInvoices(localInvoices, history, nowSec);
+  const feeStats = aggregatePlatformFeesByToken(history);
+  const hypotheticalProjections = computeHypotheticalBusinessProjections(
+    BUSINESS_PROJECTION_REFERENCE
+  );
   const activityBuckets = buildActivityBuckets({
     history,
     filter: activeChartFilter,
@@ -123,7 +134,7 @@ export default function OverviewView({
       key: `tx-${tx.id || tx.txHash}`,
       kind: "tx",
       tx,
-      badge: mine ? `WALLET • ${tx.pair}` : `CONFIRMED • ${tx.pair}`,
+      badge: mine ? `WALLET • ${tx.pair}` : `${tx.protocolVersion || "V2"} • ${tx.pair}`,
       primaryText: formatShortAddress(tx.txHash),
       subText: `${tx.amountIn} ${tx.tokenInSymbol} → ${tx.amountOut} ${tx.tokenOutSymbol}`,
       tone: mine ? "emerald" : "sky",
@@ -136,16 +147,23 @@ export default function OverviewView({
       const key = inv?.orderId ? String(inv.orderId).toLowerCase() : "";
       const paid = inv.status === "PAID" || invoiceStats.matchedSet.has(key);
       const expired = !paid && inv.deadline && Number(inv.deadline) < nowSec;
+      const sym =
+        findTokenBySymbol(inv.tokenOutSymbol || inv.tokenSymbol)?.symbol ||
+        inv.tokenOutSymbol ||
+        inv.tokenSymbol ||
+        "mUSD";
       heroFeedItems.push({
         key: `inv-${inv.orderId}`,
         kind: "inv",
         inv,
         badge: paid
-          ? `TERBAYAR • ${inv.tokenSymbol || "USDC"}`
+          ? `TERBAYAR • ${sym}`
           : expired
-          ? `KEDALUWARSA • ${inv.tokenSymbol || "USDC"}`
-          : `INVOICE LOKAL • ${inv.tokenSymbol || "USDC"}`,
-        primaryText: `${inv.amount} ${inv.tokenSymbol || "USDC"}`,
+          ? `KEDALUWARSA • ${sym}`
+          : inv.version === 3
+          ? `TERKUNCI V3 • ${sym}`
+          : `INVOICE LOKAL • ${sym}`,
+        primaryText: `${inv.exactAmountOut || inv.amount} ${sym}`,
         subText: inv.memo || formatRelativeTimeId(inv.createdAt),
         tone: paid ? "emerald" : expired ? "amber" : "sky",
       });
@@ -561,9 +579,27 @@ export default function OverviewView({
 
             <div className="space-y-3">
               {[
-                { sym: "USDC", badge: "$", color: "bg-[#1951FC]", val: tokenBalances.USDC || "0.00" },
-                { sym: "ETH", badge: "Ξ", color: "bg-indigo-600", val: tokenBalances.ETH || "0.00" },
-                { sym: "LINK", badge: "⬡", color: "bg-sky-600", val: tokenBalances.LINK || "0.00" },
+                {
+                  sym: "mUSD",
+                  alias: "USDC Mock (mUSD)",
+                  badge: "$",
+                  color: "bg-[#1951FC]",
+                  val: tokenBalances.mUSD || "0.00",
+                },
+                {
+                  sym: "mEUR",
+                  alias: "ETH Mock (mEUR · ERC-20)",
+                  badge: "Ξ",
+                  color: "bg-indigo-600",
+                  val: tokenBalances.mEUR || "0.00",
+                },
+                {
+                  sym: "mJPY",
+                  alias: "LINK Mock (mJPY)",
+                  badge: "⬡",
+                  color: "bg-sky-600",
+                  val: tokenBalances.mJPY || "0.00",
+                },
               ].map((tok) => (
                 <button
                   key={tok.sym}
@@ -572,12 +608,18 @@ export default function OverviewView({
                   className="w-full flex items-center justify-between p-3 sm:p-3.5 rounded-2xl glass-sub-card hover:border-blue-300 transition cursor-pointer text-left"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className={`w-8 h-8 rounded-full ${tok.color} text-white flex items-center justify-center font-extrabold text-xs shadow-xs shrink-0`}>
+                    <div
+                      className={`w-8 h-8 rounded-full ${tok.color} text-white flex items-center justify-center font-extrabold text-xs shadow-xs shrink-0`}
+                    >
                       {tok.badge}
                     </div>
                     <div className="min-w-0">
-                      <span className="font-extrabold text-sm text-[#0B192C] block truncate">{tok.val}</span>
-                      <span className="text-[10px] text-slate-400 font-bold block">{tok.sym}</span>
+                      <span className="font-extrabold text-sm text-[#0B192C] block truncate">
+                        {tok.val} {tok.sym}
+                      </span>
+                      <span className="text-[10px] text-slate-500 font-bold block truncate">
+                        {tok.alias}
+                      </span>
                     </div>
                   </div>
                   <span className="text-slate-400 text-xs shrink-0">›</span>
@@ -600,7 +642,7 @@ export default function OverviewView({
               <div>
                 <h3 className="font-extrabold text-sm text-[#0B192C]">Aktivitas On-Chain</h3>
                 <span className="text-[10px] text-slate-400">
-                  Event Sepolia PaymentProcessed
+                  Event Sepolia V3 (InvoiceSettled) & V2
                 </span>
               </div>
 
@@ -864,9 +906,9 @@ export default function OverviewView({
               <div className="py-8 text-center space-y-2">
                 <p className="text-xs font-semibold text-slate-500">
                   {isLoadingHistory
-                    ? "Memindai event PaymentProcessed di Sepolia..."
+                    ? "Memindai event settlement di Sepolia..."
                     : historyError ||
-                      "Belum ada transaksi PaymentProcessed dalam rentang blok Sepolia terbaru."}
+                      "Belum ada transaksi Sepolia (V3/V2) dalam rentang blok terbaru."}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   {onRefreshActivity && (
@@ -943,9 +985,9 @@ export default function OverviewView({
                     <td colSpan="5" className="py-10 text-center space-y-2">
                       <p className="text-xs font-semibold text-slate-500">
                         {isLoadingHistory
-                          ? "Memindai event PaymentProcessed di Sepolia..."
+                          ? "Memindai event settlement di Sepolia..."
                           : historyError ||
-                            "Belum ada transaksi PaymentProcessed dalam rentang blok Sepolia terbaru."}
+                            "Belum ada transaksi Sepolia (V3/V2) dalam rentang blok terbaru."}
                       </p>
                       <div className="flex items-center justify-center gap-2 pt-1">
                         {onRefreshActivity && (
@@ -1013,6 +1055,199 @@ export default function OverviewView({
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      {/* 4.5 Revenue Reporting (Per-Token Real V3 Simulated Fees + Hypothetical Projections) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-stretch">
+        {/* Per-Token Simulated Platform Fees Collected On-Chain */}
+        <div className="lg:col-span-5 min-w-0 p-4 sm:p-6 rounded-3xl surface-card flex flex-col justify-between space-y-4">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="font-extrabold text-sm text-[#0B192C]">
+                  Fee Simulasi Terkumpul (On-Chain V3)
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Berdasarkan event <code className="font-mono">InvoiceSettled</code> per token mock (tidak dijumlahkan lintas mata uang)
+                </span>
+              </div>
+              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-extrabold uppercase">
+                SEPOLIA LOG
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="p-3 rounded-2xl glass-sub-card">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                  Tx V3 Fee Terkumpul
+                </span>
+                <span className="text-lg font-extrabold text-[#0B192C] font-mono">
+                  {feeStats.v3SettledCount}
+                </span>
+              </div>
+              <div className="p-3 rounded-2xl glass-sub-card">
+                <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                  Tx Legacy V2 (0 Fee)
+                </span>
+                <span className="text-lg font-extrabold text-slate-600 font-mono">
+                  {feeStats.legacyV2Count}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {TOKENS.map((tok) => {
+                const f = feeStats.byToken[tok.symbol] || { formatted: "0.00", txCount: 0 };
+                return (
+                  <div
+                    key={tok.symbol}
+                    className="flex items-center justify-between p-2.5 rounded-2xl glass-sub-card text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <TokenIcon symbol={tok.symbol} size="w-5 h-5" />
+                      <span className="font-bold text-slate-800 truncate">
+                        {tok.displayName}
+                      </span>
+                    </div>
+                    <div className="text-right font-mono shrink-0">
+                      <span className="font-extrabold text-[#0B192C]">
+                        {f.formatted} {tok.symbol}
+                      </span>
+                      <span className="text-[10px] text-slate-500 block font-sans">
+                        {f.txCount} tx
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <p className="text-[10px] text-slate-500 leading-relaxed">
+            Kebijakan Fixed Fee V1: Transfer {SAME_TOKEN_FEE_USD_STR} mUSD-eq · Swap{" "}
+            {CROSS_TOKEN_FEE_USD_STR} mUSD-eq per settlement berhasil ke Demo Treasury.
+          </p>
+        </div>
+
+        {/* Dedicated Hypothetical Business Projections Panel */}
+        <div className="lg:col-span-7 min-w-0 p-4 sm:p-6 rounded-3xl surface-card flex flex-col justify-between space-y-4 border border-blue-100">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="font-extrabold text-sm text-[#0B192C]">
+                  Simulasi Proyeksi Bisnis (Hipotetis)
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Model proyeksi akademik — BUKAN pendapatan aktual Sepolia Testnet maupun kripto nyata
+                </span>
+              </div>
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-extrabold uppercase">
+                HIPOTETIS / SIMULASI
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block">Bauran Transaksi</span>
+                <span className="font-bold text-[#0B192C]">70% Transfer · 30% Swap</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block">Biaya Variabel</span>
+                <span className="font-bold text-[#0B192C]">Rp 50 / transaksi</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block">Biaya Tetap / Bulan</span>
+                <span className="font-bold text-[#0B192C]">Rp 3jt / 4jt / 5jt</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block">Kurs Acuan (29 Nov 2026)</span>
+                <span className="font-bold text-[#0B192C]">
+                  Rp {BUSINESS_PROJECTION_REFERENCE.idrPerUsdc.toLocaleString("id-ID")}/USDC
+                </span>
+              </div>
+            </div>
+
+            {/* Responsive Projection Cards / Table */}
+            <div className="sm:hidden space-y-2">
+              {hypotheticalProjections.map((row) => (
+                <div
+                  key={row.year}
+                  className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-1 text-xs"
+                >
+                  <div className="flex justify-between font-extrabold text-[#0B192C]">
+                    <span>{row.label}</span>
+                    <span>{row.monthlyTx.toLocaleString("id-ID")} tx/bln</span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Pendapatan Kotor/bln:</span>
+                    <span className="font-mono font-bold">
+                      {row.grossRevenueUsdMonthly.toFixed(1)} USDC (Rp{" "}
+                      {Math.round(row.grossRevenueIdrMonthly).toLocaleString("id-ID")})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Net Operasional/bln:</span>
+                    <span
+                      className={`font-mono font-extrabold ${
+                        row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
+                      }`}
+                    >
+                      {row.netOperatingIdrMonthly >= 0 ? "+" : "-"}Rp{" "}
+                      {Math.abs(Math.round(row.netOperatingIdrMonthly)).toLocaleString("id-ID")}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="hidden sm:block overflow-x-auto rounded-2xl border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-500 uppercase text-[10px] font-extrabold border-b border-slate-200">
+                  <tr>
+                    <th className="py-2.5 px-3">PERIODE</th>
+                    <th className="py-2.5 px-3">VOLUME / BLN</th>
+                    <th className="py-2.5 px-3">PENDAPATAN / BLN</th>
+                    <th className="py-2.5 px-3">BIAYA (VAR + TETAP)</th>
+                    <th className="py-2.5 px-3 text-right">NET / BLN (IDR)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {hypotheticalProjections.map((row) => (
+                    <tr key={row.year} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-3 font-sans font-extrabold text-[#0B192C]">
+                        {row.label}
+                      </td>
+                      <td className="py-2.5 px-3">{row.monthlyTx.toLocaleString("id-ID")} tx</td>
+                      <td className="py-2.5 px-3">
+                        <span className="font-bold text-[#0B192C] block">
+                          {row.grossRevenueUsdMonthly.toFixed(1)} USDC-eq
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          Rp {Math.round(row.grossRevenueIdrMonthly).toLocaleString("id-ID")}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600">
+                        Rp {row.totalCostIdrMonthly.toLocaleString("id-ID")}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-extrabold ${
+                          row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {row.netOperatingIdrMonthly >= 0 ? "+" : "-"}Rp{" "}
+                        {Math.abs(Math.round(row.netOperatingIdrMonthly)).toLocaleString("id-ID")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <p className="text-[10px] text-slate-500 leading-relaxed">
+            Asumsi hipotetis menguji titik impas unit economics Fixed Fee (rata-rata 0.065 USDC-eq/tx) terhadap pertumbuhan volume merchant.
+          </p>
         </div>
       </div>
 

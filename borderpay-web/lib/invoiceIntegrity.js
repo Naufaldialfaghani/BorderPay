@@ -1,17 +1,16 @@
 import { ethers } from "ethers";
 
 /**
- * BorderPay — Canonical Invoice Integrity Protection Engine (F-02)
+ * BorderPay — Public URL Checksum & Canonical Metadata Hash Helper
  *
- * Implements deterministic cryptographic hashing to protect invoice parameters
- * from unauthorized client-side tampering (e.g. modified receiver, amount, token, or deadline).
+ * Legacy V2 URLs use a public client-side keccak256 checksum solely for accidental
+ * link-corruption detection. A public checksum is NOT a digital signature and does
+ * NOT prove merchant identity. Authoritative V3 invoices verify locked data directly
+ * from the CoinSwapPaymentV3 smart contract on Ethereum Sepolia.
  */
 
-const INVOICE_SALT = "BORDERPAY_CANONICAL_V2_INTEGRITY_SALT";
+const LEGACY_PUBLIC_CHECKSUM_SALT = "BORDERPAY_CANONICAL_V2_INTEGRITY_SALT";
 
-/**
- * Builds a canonical string representation of an invoice payload.
- */
 export function buildCanonicalInvoicePayload({
   orderId,
   receiver,
@@ -25,12 +24,9 @@ export function buildCanonicalInvoicePayload({
   const normAmount = (amount || "0").trim();
   const normDeadline = String(deadline || "0").trim();
 
-  return `${normOrderId}|${normReceiver}|${normTokenOut}|${normAmount}|${normDeadline}|${INVOICE_SALT}`;
+  return `${normOrderId}|${normReceiver}|${normTokenOut}|${normAmount}|${normDeadline}|${LEGACY_PUBLIC_CHECKSUM_SALT}`;
 }
 
-/**
- * Computes a deterministic keccak256 checksum for the canonical invoice parameters.
- */
 export function computeInvoiceChecksum({
   orderId,
   receiver,
@@ -46,22 +42,70 @@ export function computeInvoiceChecksum({
       amount,
       deadline,
     });
-    // keccak256 hash of UTF-8 encoded canonical payload
     const hash = ethers.keccak256(ethers.toUtf8Bytes(payload));
-    // Return first 16 characters as a URL-friendly robust hex checksum (64-bit entropy)
     return hash.slice(2, 18);
   } catch (err) {
-    console.error("Error computing invoice checksum:", err);
+    console.error("Error computing legacy URL checksum:", err);
     return "";
   }
 }
 
 /**
- * Verifies if the invoice parameters match the provided checksum.
- * Returns:
- * - { status: "VERIFIED", message: "Integritas invoice terverifikasi secara kriptografis." }
- * - { status: "TAMPERED", message: "Peringatan Keamanan: Parameter invoice telah dimodifikasi!" }
- * - { status: "UNVERIFIED", message: "Invoice tidak memiliki checksum integritas (Legacy Invoice)." }
+ * Computes a deterministic compact reference string persisted on-chain during V3 registration.
+ * Binds memo, merchant display name, fee policy version, and order parameters for UI audit checks.
+ */
+export function buildV3MetadataDigest({
+  orderId,
+  chainId,
+  contractAddress,
+  receiver,
+  tokenOut,
+  exactAmountOutWei,
+  deadline,
+  feePolicyVersion = "v1",
+  memo = "",
+  merchantName = "",
+}) {
+  const canonical = [
+    "BP3",
+    String(chainId || ""),
+    String(contractAddress || "").toLowerCase(),
+    String(orderId || "").toLowerCase(),
+    String(receiver || "").toLowerCase(),
+    String(tokenOut || "").toLowerCase(),
+    String(exactAmountOutWei || "0"),
+    String(deadline || "0"),
+    String(feePolicyVersion || "v1"),
+    String(merchantName || "").trim(),
+    String(memo || "").trim(),
+  ].join("|");
+
+  return ethers.keccak256(ethers.toUtf8Bytes(canonical));
+}
+
+export function encodeV3OnChainMetadataRef({ memo = "", merchantName = "" }) {
+  const cleanMerchant = String(merchantName || "").trim().slice(0, 36);
+  const cleanMemo = String(memo || "").trim().slice(0, 64);
+  if (!cleanMerchant && !cleanMemo) return "BorderPay POS Invoice";
+  if (cleanMerchant && cleanMemo) return `${cleanMerchant} | ${cleanMemo}`;
+  return cleanMerchant || cleanMemo;
+}
+
+export function decodeV3OnChainMetadataRef(metadataRef = "") {
+  const raw = String(metadataRef || "").trim();
+  if (!raw) return { merchantName: "", memo: "" };
+  const idx = raw.indexOf(" | ");
+  if (idx > 0) {
+    return {
+      merchantName: raw.slice(0, idx).trim(),
+      memo: raw.slice(idx + 3).trim(),
+    };
+  }
+  return { merchantName: "", memo: raw };
+}
+
+/**
+ * Verifies legacy V2 public checksum parameters (tamper-check only, not cryptographic auth).
  */
 export function verifyInvoiceIntegrity({
   orderId,
@@ -76,7 +120,8 @@ export function verifyInvoiceIntegrity({
       status: "UNVERIFIED",
       isValid: false,
       isTampered: false,
-      message: "Invoice tidak menyertakan tanda tangan integritas.",
+      isPublicChecksumOnly: true,
+      message: "Invoice tidak menyertakan checksum URL publik (Legacy V2).",
     };
   }
 
@@ -93,7 +138,9 @@ export function verifyInvoiceIntegrity({
       status: "VERIFIED",
       isValid: true,
       isTampered: false,
-      message: "Integritas invoice terverifikasi secara kriptografis.",
+      isPublicChecksumOnly: true,
+      message:
+        "Checksum URL publik cocok (deteksi perubahan teks saja, bukan tanda tangan digital merchant).",
     };
   }
 
@@ -101,6 +148,7 @@ export function verifyInvoiceIntegrity({
     status: "TAMPERED",
     isValid: false,
     isTampered: true,
-    message: "Parameter invoice (nominal/penerima/koin) tidak cocok dengan checksum asli!",
+    isPublicChecksumOnly: true,
+    message: "Parameter URL invoice tidak cocok dengan checksum publik asli!",
   };
 }

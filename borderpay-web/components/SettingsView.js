@@ -235,14 +235,17 @@ export default function SettingsView({
                   key={tok.symbol}
                   type="button"
                   onClick={() => setPrefs((p) => ({ ...p, defaultToken: tok.symbol }))}
-                  className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 text-xs font-bold transition cursor-pointer ${
+                  className={`py-2 px-2 rounded-lg flex flex-col items-center justify-center gap-0.5 text-xs font-bold transition cursor-pointer ${
                     prefs.defaultToken === tok.symbol
                       ? "bg-white text-[#1951FC] shadow-2xs"
                       : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
-                  <TokenIcon symbol={tok.symbol} size="w-4 h-4" />
-                  <span>{tok.symbol}</span>
+                  <div className="flex items-center gap-1">
+                    <TokenIcon symbol={tok.symbol} size="w-4 h-4" />
+                    <span>{tok.symbol}</span>
+                  </div>
+                  <span className="text-[9px] text-slate-500 font-semibold">{tok.displayAlias}</span>
                 </button>
               ))}
             </div>
@@ -382,7 +385,25 @@ export default function SettingsView({
 
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY CONTRACT</span>
+                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY V3 (LOCKED QUOTES)</span>
+                {CONTRACT_ADDRESSES.CoinSwapPaymentV3 && (
+                  <button
+                    type="button"
+                    onClick={() => copyText(CONTRACT_ADDRESSES.CoinSwapPaymentV3, "Gateway V3")}
+                    className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Salin</span>
+                  </button>
+                )}
+              </div>
+              <p className="font-mono text-[11px] text-slate-700 break-all">
+                {CONTRACT_ADDRESSES.CoinSwapPaymentV3 || "Belum diset (isi NEXT_PUBLIC_V3_CONTRACT_ADDRESS)"}
+              </p>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY V2 (LEGACY)</span>
                 <button
                   type="button"
                   onClick={() => copyText(CONTRACT_ADDRESSES.CoinSwapPayment, "Gateway Contract")}

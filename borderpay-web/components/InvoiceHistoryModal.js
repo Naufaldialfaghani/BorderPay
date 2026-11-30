@@ -212,7 +212,8 @@ export default function InvoiceHistoryModal({
               filtered.map((inv) => {
                 const paid = isPaid(inv);
                 const expired = isExpired(inv);
-                const sym = inv.tokenSymbol || "mUSD";
+                const sym = inv.tokenOutSymbol || inv.tokenSymbol || "mUSD";
+                const isV3 = inv.version === 3;
                 const badgeShort = sym.slice(0, 2);
                 const badgeColor =
                   sym === "mUSD"
@@ -232,11 +233,14 @@ export default function InvoiceHistoryModal({
                           {badgeShort}
                         </div>
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className={`text-base font-extrabold ${expired ? "line-through text-slate-400" : "text-[#0B192C]"}`}>
-                              {inv.amount}
+                              {inv.exactAmountOut || inv.amount}
                             </span>
                             <span className="text-xs font-bold text-slate-500">{sym}</span>
+                            <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${isV3 ? "bg-blue-50 text-blue-700" : "bg-slate-200 text-slate-700"}`}>
+                              {isV3 ? "V3 Terkunci" : "Legacy V2"}
+                            </span>
                           </div>
                           <p className="text-xs font-bold text-slate-700">{inv.memo || "Pembayaran Tagihan"}</p>
                           <p className="text-[10px] font-mono text-slate-400 mt-0.5">
@@ -260,7 +264,7 @@ export default function InvoiceHistoryModal({
 
                     {showQrInline && inv.link && (
                       <div className="flex justify-center p-3 rounded-xl bg-white border border-slate-200">
-                        <QRCodeSVG value={inv.link} size={184} level="L" includeMargin={true} />
+                        <QRCodeSVG value={inv.link} size={184} level="M" includeMargin={true} />
                       </div>
                     )}
 

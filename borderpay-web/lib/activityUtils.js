@@ -1,6 +1,10 @@
+import { ethers } from "ethers";
+import { findTokenByAddress } from "../constants/contracts.js";
+import { formatWeiAmount } from "./feePolicy.js";
+
 /**
- * Pure utility functions to compute live statistics, notifications, and chart series
- * from connected Web3 wallets, browser DB (localStorage), and Sepolia blockchain logs.
+ * Pure utility functions for wallet activity aggregation, compact V3 + legacy
+ * QR link parsing, invoice reconciliation, and per-token simulated fee ledgers.
  */
 
 const DAY_MS = 86_400_000;
@@ -50,17 +54,24 @@ export function getMatchedOrderIds(history = []) {
   return set;
 }
 
-export function summarizeInvoices(localInvoices = [], history = [], nowSec = Math.floor(Date.now() / 1000)) {
+export function summarizeInvoices(
+  localInvoices = [],
+  history = [],
+  nowSec = Math.floor(Date.now() / 1000)
+) {
   const matchedSet = getMatchedOrderIds(history);
   let activeCount = 0;
   let expiredCount = 0;
   let paidCount = 0;
+  let cancelledCount = 0;
 
   for (const inv of localInvoices) {
     const orderKey = inv?.orderId ? String(inv.orderId).toLowerCase() : "";
     const isPaid = inv?.status === "PAID" || (orderKey && matchedSet.has(orderKey));
     if (isPaid) {
       paidCount += 1;
+    } else if (inv?.status === "CANCELLED") {
+      cancelledCount += 1;
     } else if (inv?.deadline && Number(inv.deadline) < nowSec) {
       expiredCount += 1;
     } else {
@@ -73,7 +84,70 @@ export function summarizeInvoices(localInvoices = [], history = [], nowSec = Mat
     activeCount,
     expiredCount,
     paidCount,
+    cancelledCount,
     matchedSet,
+  };
+}
+
+/**
+ * Aggregates simulated platform fees STRICTLY per mock token (never summing
+ * distinct token currencies like mUSD + mEUR + mJPY together).
+ */
+export function aggregatePlatformFeesByToken(history = []) {
+  const totalsWei = {
+    mUSD: 0n,
+    mEUR: 0n,
+    mJPY: 0n,
+  };
+  const counts = {
+    mUSD: 0,
+    mEUR: 0,
+    mJPY: 0,
+  };
+  let v3SettledCount = 0;
+  let legacyV2Count = 0;
+
+  for (const tx of history) {
+    if (tx?.version === 3 || tx?.protocolVersion === "V3") {
+      v3SettledCount += 1;
+      const sym =
+        findTokenByAddress(tx.tokenInAddress)?.symbol ||
+        tx.tokenInSymbol ||
+        "mUSD";
+      try {
+        const feeWei = BigInt(tx.platformFeeWei || "0");
+        if (feeWei > 0n) {
+          totalsWei[sym] = (totalsWei[sym] || 0n) + feeWei;
+          counts[sym] = (counts[sym] || 0) + 1;
+        }
+      } catch {
+        // Ignore unparseable fee
+      }
+    } else {
+      legacyV2Count += 1;
+    }
+  }
+
+  return {
+    v3SettledCount,
+    legacyV2Count,
+    byToken: {
+      mUSD: {
+        wei: totalsWei.mUSD.toString(),
+        formatted: formatWeiAmount(totalsWei.mUSD, { maxFractionDigits: 4, minFractionDigits: 2 }),
+        txCount: counts.mUSD,
+      },
+      mEUR: {
+        wei: totalsWei.mEUR.toString(),
+        formatted: formatWeiAmount(totalsWei.mEUR, { maxFractionDigits: 6, minFractionDigits: 2 }),
+        txCount: counts.mEUR,
+      },
+      mJPY: {
+        wei: totalsWei.mJPY.toString(),
+        formatted: formatWeiAmount(totalsWei.mJPY, { maxFractionDigits: 4, minFractionDigits: 2 }),
+        txCount: counts.mJPY,
+      },
+    },
   };
 }
 
@@ -230,53 +304,35 @@ export function buildLiveNotifications({
   }
 
   for (const inv of localInvoices.slice(0, 3)) {
-    const orderKey = inv?.orderId ? String(inv.orderId).toLowerCase() : "";
-    const isPaid = inv?.status === "PAID" || (orderKey && matchedSet.has(orderKey));
+    const key = inv?.orderId ? String(inv.orderId).toLowerCase() : "";
+    const isPaid = inv?.status === "PAID" || (key && matchedSet.has(key));
     const isExpired = !isPaid && inv?.deadline && Number(inv.deadline) < nowSec;
-    const shortId = inv?.orderId ? `${inv.orderId.slice(0, 10)}...` : "Invoice";
-    const sym = inv?.tokenSymbol || "mUSD";
-
-    if (isPaid) {
-      items.push({
-        id: `inv-paid-${inv.orderId}`,
-        title: "Pembayaran invoice terkonfirmasi",
-        desc: `Invoice ${shortId} (${inv.amount} ${sym}) sudah tercatat terbayar.`,
-        time: formatRelativeTimeId(inv.updatedAt || inv.createdAt, nowMs),
-        unread: true,
-        tone: "emerald",
-        actionLabel: "Lihat Invoice",
-        actionType: "history",
-      });
-    } else if (isExpired) {
-      items.push({
-        id: `inv-exp-${inv.orderId}`,
-        title: "Invoice lokal kedaluwarsa",
-        desc: `Invoice ${shortId} sebesar ${inv.amount} ${sym} telah melewati batas waktu.`,
-        time: formatRelativeTimeId(inv.deadline, nowMs),
-        unread: false,
-        tone: "amber",
-        actionLabel: "Buat Ulang",
-        actionType: "history",
-      });
-    } else {
-      items.push({
-        id: `inv-act-${inv.orderId}`,
-        title: "QR invoice lokal dibuat",
-        desc: `Tagihan ${shortId} sebesar ${inv.amount} ${sym} siap dibayar.`,
-        time: formatRelativeTimeId(inv.createdAt, nowMs),
-        unread: true,
-        tone: "emerald",
-        actionLabel: "Lihat Invoice",
-        actionType: "history",
-      });
-    }
+    const sym = inv.tokenOutSymbol || inv.tokenSymbol || "mUSD";
+    items.push({
+      id: `inv-${inv.orderId}`,
+      title: isPaid
+        ? `Invoice ${formatShortAddress(inv.orderId, 8, 4)} telah terbayar`
+        : isExpired
+        ? `Invoice ${inv.amount} ${sym} kedaluwarsa`
+        : `Invoice ${inv.amount} ${sym} ${inv.version === 3 ? "terkunci on-chain" : "aktif"}`,
+      desc: inv.memo || `Penerima ${formatShortAddress(inv.receiver)}`,
+      time: formatRelativeTimeId(inv.createdAt, nowMs),
+      unread: !isPaid && !isExpired,
+      tone: isPaid ? "emerald" : isExpired ? "amber" : "blue",
+      actionLabel: "Lihat Riwayat",
+      actionType: "history",
+    });
   }
 
   for (const tx of history.slice(0, 3)) {
+    const feeSuffix =
+      tx.platformFeeFormatted && tx.platformFeeFormatted !== "0.00"
+        ? ` • Fee ${tx.platformFeeFormatted} ${tx.tokenInSymbol}`
+        : "";
     items.push({
-      id: `tx-${tx.txHash}`,
-      title: `${tx.type === "Swap" ? "Settlement auto-swap" : "Transfer langsung"} Sepolia`,
-      desc: `${tx.amountIn} ${tx.tokenInSymbol} → ${tx.amountOut} ${tx.tokenOutSymbol} (${formatShortAddress(tx.txHash)}).`,
+      id: `tx-${tx.id || tx.txHash}`,
+      title: `${tx.type === "Swap" ? "Swap" : "Transfer"} on-chain berhasil`,
+      desc: `${tx.amountIn} ${tx.tokenInSymbol} → ${tx.amountOut} ${tx.tokenOutSymbol} (${formatShortAddress(tx.txHash)})${feeSuffix}`,
       time: tx.time || formatRelativeTimeId(tx.timestamp, nowMs),
       unread: true,
       tone: "emerald",
@@ -288,15 +344,44 @@ export function buildLiveNotifications({
   return items;
 }
 
+/**
+ * Builds a compact QR-friendly payment URL for locked V3 on-chain invoices.
+ * Keeps the QR payload minimal (routing + orderId) so Sepolia acts as source of truth
+ * across devices without oversized QR codes.
+ */
+export function buildBorderPayV3PaymentLink({
+  origin = "",
+  orderId,
+  chainId = 11155111,
+  contractAddress,
+  merchantName = "",
+}) {
+  const params = new URLSearchParams({
+    v: "3",
+    chainId: String(chainId),
+    contract: String(contractAddress || ""),
+    orderId: String(orderId || ""),
+  });
+  if (merchantName && merchantName.trim()) {
+    params.set("merchant", merchantName.trim().slice(0, 32));
+  }
+  const cleanOrigin = origin ? String(origin).replace(/\/$/, "") : "";
+  return `${cleanOrigin}/pay?${params.toString()}`;
+}
+
+/**
+ * Parses and validates both V3 compact routing QR URLs (`/pay?v=3&chainId=...&contract=...&orderId=...`)
+ * and legacy V2 invoice URLs (`/pay?orderId=...&receiver=...&amount=...`).
+ */
 export function parseBorderPayPaymentLink(rawText, baseOrigin = "https://borderpay.local") {
   const trimmed = typeof rawText === "string" ? rawText.trim() : "";
   if (!trimmed) {
     throw new Error("Harap masukkan atau pindai link invoice BorderPay.");
   }
 
-  if (trimmed === "https://borderpay.finance/preview") {
+  if (trimmed === "https://borderpay.finance/preview" || trimmed === "/preview") {
     throw new Error(
-      "QR masih berupa Draft Preview. Klik tombol 'Generate QR' di halaman Create QR terlebih dahulu."
+      "QR belum terdaftar. Lengkapi dan daftarkan invoice di halaman Create QR terlebih dahulu."
     );
   }
 
@@ -314,6 +399,24 @@ export function parseBorderPayPaymentLink(rawText, baseOrigin = "https://borderp
   }
 
   const params = urlObj.searchParams;
+  const versionParam = params.get("v");
+
+  if (versionParam === "3") {
+    const orderId = params.get("orderId") || "";
+    const contractAddr = params.get("contract") || "";
+    const chainId = params.get("chainId") || "";
+    if (!orderId || !ethers.isHexString(orderId, 32)) {
+      throw new Error("Order ID invoice V3 tidak valid (harus 32-byte bytes32 hex).");
+    }
+    if (!ethers.isAddress(contractAddr)) {
+      throw new Error("Alamat gateway V3 pada QR invoice tidak valid.");
+    }
+    if (!chainId || Number.isNaN(Number(chainId))) {
+      throw new Error("Chain ID jaringan Sepolia tidak valid pada QR invoice V3.");
+    }
+    return `/pay?${params.toString()}`;
+  }
+
   if (!params.get("orderId") || !params.get("receiver") || !params.get("amount")) {
     throw new Error("Parameter invoice tidak lengkap (orderId, receiver, atau amount hilang).");
   }

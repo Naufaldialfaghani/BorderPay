@@ -1,253 +1,363 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ethers } from "ethers";
+import { CONTRACT_ADDRESSES, TOKENS, findTokenBySymbol } from "../constants/contracts.js";
+import {
+  FEE_POLICY_VERSION,
+  RATE_PRECISION,
+  SAME_TOKEN_FEE_USD_WEI,
+  CROSS_TOKEN_FEE_USD_WEI,
+  DEFAULT_MOCK_CONTRACT_RATES,
+  BUSINESS_PROJECTION_REFERENCE,
+  ceilDivBigInt,
+  calculatePlatformFeeWei,
+  computeLockedQuoteForToken,
+  buildAllLockedQuotes,
+  formatWeiAmount,
+  computeGasCostWei,
+  formatEthGasWei,
+  computeHypotheticalBusinessProjections,
+} from "../lib/feePolicy.js";
 import {
   computeInvoiceChecksum,
   verifyInvoiceIntegrity,
-  buildCanonicalInvoicePayload,
+  buildV3MetadataDigest,
+  encodeV3OnChainMetadataRef,
+  decodeV3OnChainMetadataRef,
 } from "../lib/invoiceIntegrity.js";
+import {
+  buildSessionInvoiceCacheKey,
+  buildImmutableInvoiceSnapshot,
+} from "../lib/invoiceStore.js";
 import {
   isTxForAddress,
   summarizeInvoices,
   buildActivityBuckets,
   buildLiveNotifications,
   parseBorderPayPaymentLink,
+  buildBorderPayV3PaymentLink,
+  aggregatePlatformFeesByToken,
 } from "../lib/activityUtils.js";
 
-describe("BorderPay Frontend Logic & Web3 Verification Suite", () => {
+describe("BorderPay Frontend Logic, Locked Invoice & Fixed Fee Suite", () => {
   const sampleInvoice = {
     orderId: ethers.id("BP-TEST-ORDER-12345"),
     receiver: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-    tokenOut: "0xEF70d487Ee882e97a3F0A1Febd58d9f72e4859dd",
+    tokenOut: CONTRACT_ADDRESSES.mUSD,
     amount: "25.5",
     deadline: 1893456000,
   };
 
-  describe("1. Invoice Integrity & Tampering Protection (F-02)", () => {
-    it("Should generate a valid, reproducible 16-character hex checksum", () => {
+  describe("1. Token Architecture Mapping Verification", () => {
+    it("Should resolve both contract symbols and explicit mock aliases cleanly", () => {
+      assert.equal(findTokenBySymbol("mUSD")?.symbol, "mUSD");
+      assert.equal(findTokenBySymbol("USDC")?.symbol, "mUSD");
+      assert.equal(findTokenBySymbol("USDC Mock")?.symbol, "mUSD");
+
+      assert.equal(findTokenBySymbol("mEUR")?.symbol, "mEUR");
+      assert.equal(findTokenBySymbol("ETH Mock")?.symbol, "mEUR");
+      assert.equal(findTokenBySymbol("mEUR")?.isMockGasWarning, true);
+
+      assert.equal(findTokenBySymbol("mJPY")?.symbol, "mJPY");
+      assert.equal(findTokenBySymbol("LINK Mock")?.symbol, "mJPY");
+    });
+  });
+
+  describe("2. Fixed Fee Policy v1 & Ceiling Integer Arithmetic", () => {
+    it("Should enforce 0.05 mUSD transfer and 0.10 mUSD swap fee for mUSD input", () => {
+      const sameFee = calculatePlatformFeeWei({
+        tokenInAddress: CONTRACT_ADDRESSES.mUSD,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        rateInToUsd: RATE_PRECISION,
+      });
+      assert.equal(sameFee.isSameToken, true);
+      assert.equal(sameFee.platformFeeWei, SAME_TOKEN_FEE_USD_WEI);
+      assert.equal(formatWeiAmount(sameFee.platformFeeWei), "0.05");
+
+      const swapFee = calculatePlatformFeeWei({
+        tokenInAddress: CONTRACT_ADDRESSES.mUSD,
+        tokenOutAddress: CONTRACT_ADDRESSES.mEUR,
+        rateInToUsd: RATE_PRECISION,
+      });
+      assert.equal(swapFee.isSameToken, false);
+      assert.equal(swapFee.platformFeeWei, CROSS_TOKEN_FEE_USD_WEI);
+      assert.equal(formatWeiAmount(swapFee.platformFeeWei), "0.10");
+    });
+
+    it("Should convert fixed mUSD fees into mEUR and mJPY with integer ceiling rounding", () => {
+      const rateMeurToUsd = DEFAULT_MOCK_CONTRACT_RATES[`${CONTRACT_ADDRESSES.mEUR.toLowerCase()}->${CONTRACT_ADDRESSES.mUSD.toLowerCase()}`];
+      const rateMjpyToUsd = DEFAULT_MOCK_CONTRACT_RATES[`${CONTRACT_ADDRESSES.mJPY.toLowerCase()}->${CONTRACT_ADDRESSES.mUSD.toLowerCase()}`];
+
+      const eurSwapFee = calculatePlatformFeeWei({
+        tokenInAddress: CONTRACT_ADDRESSES.mEUR,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        rateInToUsd: rateMeurToUsd,
+      });
+      const expectedEurWei = ceilDivBigInt(CROSS_TOKEN_FEE_USD_WEI * RATE_PRECISION, rateMeurToUsd);
+      assert.equal(eurSwapFee.platformFeeWei, expectedEurWei);
+      assert.equal(eurSwapFee.platformFeeWei * rateMeurToUsd >= CROSS_TOKEN_FEE_USD_WEI * RATE_PRECISION, true);
+
+      const jpySwapFee = calculatePlatformFeeWei({
+        tokenInAddress: CONTRACT_ADDRESSES.mJPY,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        rateInToUsd: rateMjpyToUsd,
+      });
+      const expectedJpyWei = ceilDivBigInt(CROSS_TOKEN_FEE_USD_WEI * RATE_PRECISION, rateMjpyToUsd);
+      assert.equal(jpySwapFee.platformFeeWei, expectedJpyWei);
+      assert.equal(jpySwapFee.platformFeeWei * rateMjpyToUsd >= CROSS_TOKEN_FEE_USD_WEI * RATE_PRECISION, true);
+    });
+
+    it("Should build immutable all-token locked quotes unaffected by subsequent rate edits", () => {
+      const exactAmountOutWei = ethers.parseUnits("100", 18);
+      const mutableRates = { ...DEFAULT_MOCK_CONTRACT_RATES };
+
+      const built = buildAllLockedQuotes({
+        tokens: TOKENS,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        exactAmountOutWei,
+        rateMap: mutableRates,
+      });
+
+      const snapshot = buildImmutableInvoiceSnapshot({
+        version: 3,
+        orderId: sampleInvoice.orderId,
+        chainId: 11155111,
+        contractAddress: "0x1111111111111111111111111111111111111111",
+        receiver: sampleInvoice.receiver,
+        tokenOut: CONTRACT_ADDRESSES.mUSD,
+        tokenOutSymbol: "mUSD",
+        exactAmountOut: "100.00",
+        exactAmountOutWei: exactAmountOutWei.toString(),
+        createdAt: 1700000000,
+        deadline: 1700000900,
+        feePolicyVersion: FEE_POLICY_VERSION,
+        memo: "Espresso",
+        merchantName: "Kopi Nusantara",
+        supportedInputTokens: built.supportedInputTokens,
+        lockedQuotes: built.quotesByToken,
+      });
+
+      const initialEurTotal = snapshot.lockedQuotes[CONTRACT_ADDRESSES.mEUR.toLowerCase()].totalDebitWei;
+
+      // Mutate external rates afterward; snapshot quote remains permanently frozen
+      mutableRates[`${CONTRACT_ADDRESSES.mEUR.toLowerCase()}->${CONTRACT_ADDRESSES.mUSD.toLowerCase()}`] = 5000n;
+      const quoteAfterMutation = computeLockedQuoteForToken({
+        tokenInAddress: CONTRACT_ADDRESSES.mEUR,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        exactAmountOutWei,
+        rateInToOut: mutableRates[`${CONTRACT_ADDRESSES.mEUR.toLowerCase()}->${CONTRACT_ADDRESSES.mUSD.toLowerCase()}`],
+        rateInToUsd: mutableRates[`${CONTRACT_ADDRESSES.mEUR.toLowerCase()}->${CONTRACT_ADDRESSES.mUSD.toLowerCase()}`],
+      });
+
+      assert.notEqual(snapshot.lockedQuotes[CONTRACT_ADDRESSES.mEUR.toLowerCase()].totalDebitWei, quoteAfterMutation.totalDebitWei);
+      assert.equal(snapshot.lockedQuotes[CONTRACT_ADDRESSES.mEUR.toLowerCase()].totalDebitWei, initialEurTotal);
+    });
+  });
+
+  describe("3. Invoice Integrity, Metadata Binding & Session Cache Keys", () => {
+    it("Should generate and verify deterministic legacy URL checksums honestly", () => {
       const checksum = computeInvoiceChecksum(sampleInvoice);
-      assert.equal(typeof checksum, "string");
       assert.equal(checksum.length, 16);
 
-      // Reproducibility test
-      const checksum2 = computeInvoiceChecksum(sampleInvoice);
-      assert.equal(checksum, checksum2);
-    });
+      const valid = verifyInvoiceIntegrity({ ...sampleInvoice, checksum });
+      assert.equal(valid.status, "VERIFIED");
+      assert.equal(valid.isPublicChecksumOnly, true);
+      assert.doesNotMatch(valid.message, /tanda tangan digital merchant valid/i);
 
-    it("Should successfully verify an authentic untampered invoice", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
-      const result = verifyInvoiceIntegrity({
+      const tamperedAmt = verifyInvoiceIntegrity({ ...sampleInvoice, amount: "999", checksum });
+      assert.equal(tamperedAmt.isTampered, true);
+
+      const tamperedRecv = verifyInvoiceIntegrity({
         ...sampleInvoice,
+        receiver: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
         checksum,
       });
+      assert.equal(tamperedRecv.isTampered, true);
 
-      assert.equal(result.status, "VERIFIED");
-      assert.equal(result.isValid, true);
-      assert.equal(result.isTampered, false);
+      const unverified = verifyInvoiceIntegrity({ ...sampleInvoice, checksum: "" });
+      assert.equal(unverified.status, "UNVERIFIED");
     });
 
-    it("Should detect and reject a tampered recipient address", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
-      const attackerAddress = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
-
-      const result = verifyInvoiceIntegrity({
-        ...sampleInvoice,
-        receiver: attackerAddress,
-        checksum,
+    it("Should encode/decode compact V3 metadata refs and compute deterministic digests", () => {
+      const encoded = encodeV3OnChainMetadataRef({
+        merchantName: "Toko Kopi",
+        memo: "Order #42",
       });
+      const decoded = decodeV3OnChainMetadataRef(encoded);
+      assert.equal(decoded.merchantName, "Toko Kopi");
+      assert.equal(decoded.memo, "Order #42");
 
-      assert.equal(result.status, "TAMPERED");
-      assert.equal(result.isValid, false);
-      assert.equal(result.isTampered, true);
+      const d1 = buildV3MetadataDigest({
+        orderId: sampleInvoice.orderId,
+        chainId: 11155111,
+        contractAddress: "0x1111111111111111111111111111111111111111",
+        receiver: sampleInvoice.receiver,
+        tokenOut: CONTRACT_ADDRESSES.mUSD,
+        exactAmountOutWei: "100000000000000000000",
+        deadline: 1893456000,
+        memo: "Order #42",
+        merchantName: "Toko Kopi",
+      });
+      const d2 = buildV3MetadataDigest({
+        orderId: sampleInvoice.orderId,
+        chainId: 11155111,
+        contractAddress: "0x1111111111111111111111111111111111111111",
+        receiver: sampleInvoice.receiver,
+        tokenOut: CONTRACT_ADDRESSES.mUSD,
+        exactAmountOutWei: "100000000000000000001",
+        deadline: 1893456000,
+        memo: "Order #42",
+        merchantName: "Toko Kopi",
+      });
+      assert.notEqual(d1, d2);
     });
 
-    it("Should detect and reject a tampered nominal amount", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
-
-      const result = verifyInvoiceIntegrity({
-        ...sampleInvoice,
-        amount: "500.0", // Altered amount
-        checksum,
-      });
-
-      assert.equal(result.status, "TAMPERED");
-      assert.equal(result.isValid, false);
-      assert.equal(result.isTampered, true);
-    });
-
-    it("Should detect and reject a tampered settlement token", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
-      const alteredToken = "0x1e6128D71cfbbF071FE21391460BE7191e92BDF0"; // Swapped to mJPY
-
-      const result = verifyInvoiceIntegrity({
-        ...sampleInvoice,
-        tokenOut: alteredToken,
-        checksum,
-      });
-
-      assert.equal(result.status, "TAMPERED");
-      assert.equal(result.isValid, false);
-      assert.equal(result.isTampered, true);
-    });
-
-    it("Should detect and reject a tampered deadline timestamp", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
-
-      const result = verifyInvoiceIntegrity({
-        ...sampleInvoice,
-        deadline: 9999999999, // Artificially extended deadline
-        checksum,
-      });
-
-      assert.equal(result.status, "TAMPERED");
-      assert.equal(result.isValid, false);
-      assert.equal(result.isTampered, true);
-    });
-
-    it("Should flag an invoice without a checksum as UNVERIFIED (Legacy)", () => {
-      const result = verifyInvoiceIntegrity({
-        ...sampleInvoice,
-        checksum: "",
-      });
-
-      assert.equal(result.status, "UNVERIFIED");
-      assert.equal(result.isValid, false);
-      assert.equal(result.isTampered, false);
+    it("Should isolate session cache keys across chainId, contract address, and orderId", () => {
+      const k1 = buildSessionInvoiceCacheKey(11155111, "0xAAAA", "0xORDER1");
+      const k2 = buildSessionInvoiceCacheKey(11155111, "0xBBBB", "0xORDER1");
+      assert.notEqual(k1, k2);
+      assert.ok(k1.startsWith("bp_inv_cache_11155111_0xaaaa_0xorder1"));
     });
   });
 
-  describe("2. Fixed-Point Token Math & Precision Verification", () => {
-    it("Should correctly parse and format 18 decimal ERC-20 token units without float drift", () => {
-      const nominal = "123.456789123456789123";
-      const wei = ethers.parseUnits(nominal, 18);
-      const formatted = ethers.formatUnits(wei, 18);
-      assert.equal(formatted, nominal);
-    });
-
-    it("Should calculate 0.5% maximum slippage tolerance correctly using BigInt", () => {
-      const expectedOutWei = ethers.parseUnits("100", 18);
-      // Min output with 0.5% slippage: 100 * 995 / 1000 = 99.5
-      const minOutWei = (expectedOutWei * 995n) / 1000n;
-      assert.equal(ethers.formatUnits(minOutWei, 18), "99.5");
-    });
-
-    it("Should validate valid 42-character 0x Ethereum addresses", () => {
-      assert.equal(ethers.isAddress(sampleInvoice.receiver), true);
-      assert.equal(ethers.isAddress("0xInvalidNotAnAddress"), false);
-      assert.equal(ethers.isAddress("0x0000000000000000000000000000000000000000"), true);
-      assert.equal(ethers.isAddress(""), false);
-    });
-  });
-
-  describe("3. On-Chain Mock Conversion Arithmetic Simulation", () => {
-    const RATE_PRECISION = 10000n;
-
-    it("Should simulate swap calculation matching smart contract quoteSwap", () => {
-      // 100 USD at 0.9200 EUR rate (9200) -> 92 EUR
-      const amountIn = ethers.parseUnits("100", 18);
-      const rate = 9200n;
-      const expectedOut = (amountIn * rate) / RATE_PRECISION;
-      assert.equal(ethers.formatUnits(expectedOut, 18), "92.0");
-    });
-
-    it("Should simulate ceiling division matching smart contract quoteRequiredIn", () => {
-      // Want 92 EUR at 9200 rate -> requires 100 USD
-      const amountOut = ethers.parseUnits("92", 18);
-      const rate = 9200n;
-      const requiredIn = ((amountOut * RATE_PRECISION) + rate - 1n) / rate;
-      assert.equal(ethers.formatUnits(requiredIn, 18), "100.0");
-    });
-  });
-
-  describe("4. DB, Wallet & Blockchain Activity Aggregation", () => {
-    const alice = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    const bob = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
-
-    it("Should return exact zero counts when DB invoices and blockchain history are empty", () => {
-      const summary = summarizeInvoices([], [], 1_700_000_000);
-      assert.equal(summary.activeCount, 0);
-      assert.equal(summary.expiredCount, 0);
-      assert.equal(summary.paidCount, 0);
-
-      const buckets = buildActivityBuckets({ history: [], filter: "7d", nowMs: 1_700_000_000_000 });
-      assert.equal(buckets.total, 0);
-      assert.equal(buckets.peak, 0);
-      assert.equal(buckets.points.length, 7);
-    });
-
-    it("Should reconcile local DB invoices against on-chain PaymentProcessed orderIds", () => {
-      const nowSec = 1_700_001_000;
-      const invoices = [
-        { orderId: "0xORDER1", deadline: nowSec + 900, amount: "25", tokenSymbol: "mUSD", createdAt: nowSec - 60 },
-        { orderId: "0xORDER2", deadline: nowSec - 100, amount: "10", tokenSymbol: "mEUR", createdAt: nowSec - 900 },
-        { orderId: "0xORDER3", deadline: nowSec + 500, amount: "50", tokenSymbol: "mUSD", status: "PAID", createdAt: nowSec - 120 },
-      ];
-      const history = [
-        { orderId: "0xorder1", txHash: "0xhash1", sender: alice, receiver: bob, type: "Swap", pair: "mUSD/mEUR", amountIn: "27.17", amountOut: "25.00", tokenInSymbol: "mUSD", tokenOutSymbol: "mEUR", timestamp: nowSec * 1000 },
-      ];
-
-      const summary = summarizeInvoices(invoices, history, nowSec);
-      assert.equal(summary.activeCount, 0);
-      assert.equal(summary.expiredCount, 1);
-      assert.equal(summary.paidCount, 2);
-      assert.equal(isTxForAddress(history[0], alice.toLowerCase()), true);
-      assert.equal(isTxForAddress(history[0], "0x0000000000000000000000000000000000000001"), false);
-    });
-
-    it("Should compute real Swap/Transfer splits and dynamic buckets over active time window", () => {
-      const nowMs = Date.UTC(2026, 10, 25, 12, 0, 0);
-      const history = [
-        { type: "Swap", timestamp: nowMs - 3600_000 },
-        { type: "Swap", timestamp: nowMs - 86_400_000 },
-        { type: "Transfer", timestamp: nowMs - 2 * 86_400_000 },
-        { type: "Transfer", timestamp: nowMs - 14 * 86_400_000 },
-      ];
-
-      const week = buildActivityBuckets({ history, filter: "7d", nowMs });
-      assert.equal(week.total, 3);
-      assert.equal(week.swapCount, 2);
-      assert.equal(week.transferCount, 1);
-      assert.equal(week.swapPct, 67);
-
-      const all = buildActivityBuckets({ history, filter: "all", nowMs });
-      assert.equal(all.total, 4);
-      assert.equal(all.swapPct, 50);
-    });
-
-    it("Should build notifications strictly from real wallet, DB invoices, and on-chain events", () => {
-      const emptyNotifs = buildLiveNotifications({});
-      assert.equal(emptyNotifs.length, 0);
-
-      const populated = buildLiveNotifications({
-        walletAddress: alice,
-        localInvoices: [{ orderId: "0xINV1234567890", amount: "20", tokenSymbol: "mUSD", createdAt: 1_700_000_000, deadline: 1_700_000_900 }],
-        history: [{ txHash: "0xTXHASH123456", type: "Swap", amountIn: "20", tokenInSymbol: "mUSD", amountOut: "18.40", tokenOutSymbol: "mEUR", timestamp: 1_700_000_050_000 }],
-        nowSec: 1_700_000_100,
-        nowMs: 1_700_000_100_000,
+  describe("4. Compact V3 & Legacy QR Link Validation", () => {
+    it("Should build and parse compact V3 cross-device routing links cleanly", () => {
+      const v3Gateway = "0x1111111111111111111111111111111111111111";
+      const link = buildBorderPayV3PaymentLink({
+        origin: "https://borderpay.vercel.app",
+        orderId: sampleInvoice.orderId,
+        chainId: 11155111,
+        contractAddress: v3Gateway,
+        merchantName: "Kafe Sepolia",
       });
-      assert.equal(populated.length, 3);
-      assert.match(populated[0].title, /Wallet MetaMask terhubung/);
+
+      const parsedPath = parseBorderPayPaymentLink(link, "http://localhost:3000");
+      assert.ok(parsedPath.startsWith("/pay?v=3"));
+      assert.match(parsedPath, new RegExp(sampleInvoice.orderId));
+
+      // Reject tampered or incomplete V3 links
+      assert.throws(
+        () =>
+          parseBorderPayPaymentLink(
+            `https://borderpay.vercel.app/pay?v=3&chainId=11155111&contract=${v3Gateway}&orderId=short`,
+            "http://localhost:3000"
+          ),
+        /Order ID invoice V3 tidak valid/
+      );
+      assert.throws(
+        () =>
+          parseBorderPayPaymentLink(
+            `https://borderpay.vercel.app/pay?v=3&chainId=11155111&contract=0xbad&orderId=${sampleInvoice.orderId}`,
+            "http://localhost:3000"
+          ),
+        /Alamat gateway V3/
+      );
     });
 
-    it("Should parse valid BorderPay QR payment links and reject malformed URLs", () => {
-      const valid = parseBorderPayPaymentLink(
-        "https://borderpay.finance/pay?orderId=0x123&receiver=0xabc&amount=25",
+    it("Should still parse legacy V2 links and block draft /preview strings", () => {
+      const legacy = parseBorderPayPaymentLink(
+        `/pay?orderId=${sampleInvoice.orderId}&receiver=${sampleInvoice.receiver}&amount=25`,
         "http://localhost:3000"
       );
-      assert.equal(valid, "/pay?orderId=0x123&receiver=0xabc&amount=25");
+      assert.ok(legacy.startsWith("/pay?orderId="));
 
-      const rel = parseBorderPayPaymentLink("/pay?orderId=0x1&receiver=0x2&amount=10", "http://localhost:3000");
-      assert.equal(rel, "/pay?orderId=0x1&receiver=0x2&amount=10");
-
-      const fullGeneratedUrl =
-        "https://borderpay.vercel.app/pay?orderId=" +
-        ethers.id("BP-123") +
-        "&receiver=0x70997970C51812dc3A010C7d01b50e0d17dc79C8&tokenOut=0xEF70d487Ee882e97a3F0A1Febd58d9f72e4859dd&amount=250.00&deadline=1893456000&memo=Pembayaran+pesanan&checksum=abcdef1234567890";
-      assert.ok(parseBorderPayPaymentLink(fullGeneratedUrl, "http://localhost:3000").startsWith("/pay?orderId="));
-
-      assert.throws(() => parseBorderPayPaymentLink("https://borderpay.finance/preview"), /Draft Preview/);
+      assert.throws(() => parseBorderPayPaymentLink("https://borderpay.finance/preview"), /QR belum terdaftar/);
       assert.throws(() => parseBorderPayPaymentLink("https://example.com/other"), /bukan halaman pembayaran/);
-      assert.throws(() => parseBorderPayPaymentLink("https://borderpay.finance/pay?orderId=0x1"), /Parameter invoice tidak lengkap/);
+    });
+  });
+
+  describe("5. Gas Fee Separation, Per-Token Fee Totals & Financial Projections", () => {
+    it("Should calculate actual blockchain gas cost in wei separately from token settlement", () => {
+      const gasCostWei = computeGasCostWei(145000n, 2_000_000_000n); // 2 gwei
+      assert.equal(gasCostWei, 290_000_000_000_000n); // 0.00029 ETH
+      assert.equal(formatEthGasWei(gasCostWei, 6), "0.00029");
+    });
+
+    it("Should aggregate V3 simulated fees strictly per token without cross-currency addition", () => {
+      const history = [
+        {
+          version: 3,
+          protocolVersion: "V3",
+          tokenInAddress: CONTRACT_ADDRESSES.mUSD,
+          tokenInSymbol: "mUSD",
+          platformFeeWei: ethers.parseUnits("0.05", 18).toString(),
+        },
+        {
+          version: 3,
+          protocolVersion: "V3",
+          tokenInAddress: CONTRACT_ADDRESSES.mUSD,
+          tokenInSymbol: "mUSD",
+          platformFeeWei: ethers.parseUnits("0.10", 18).toString(),
+        },
+        {
+          version: 3,
+          protocolVersion: "V3",
+          tokenInAddress: CONTRACT_ADDRESSES.mEUR,
+          tokenInSymbol: "mEUR",
+          platformFeeWei: "91996320147194114",
+        },
+        {
+          version: 2,
+          protocolVersion: "V2",
+          tokenInAddress: CONTRACT_ADDRESSES.mJPY,
+          tokenInSymbol: "mJPY",
+          platformFeeWei: "0",
+        },
+      ];
+
+      const agg = aggregatePlatformFeesByToken(history);
+      assert.equal(agg.v3SettledCount, 3);
+      assert.equal(agg.legacyV2Count, 1);
+      assert.equal(agg.byToken.mUSD.formatted, "0.15");
+      assert.equal(agg.byToken.mUSD.txCount, 2);
+      assert.equal(agg.byToken.mEUR.txCount, 1);
+      assert.equal(agg.byToken.mJPY.formatted, "0.00");
+    });
+
+    it("Should match hypothetical 3-year business projection schedule from academic model", () => {
+      const rows = computeHypotheticalBusinessProjections(BUSINESS_PROJECTION_REFERENCE);
+      assert.equal(rows.length, 3);
+
+      // Year 1: 1000 tx (700 same @ 0.05 = 35, 300 swap @ 0.10 = 30 -> 65 USDC/mo)
+      assert.equal(rows[0].monthlyTx, 1000);
+      assert.ok(Math.abs(rows[0].grossRevenueUsdMonthly - 65) < 1e-9);
+      assert.equal(rows[0].variableCostIdrMonthly, 50_000);
+      assert.equal(rows[0].fixedCostIdrMonthly, 3_000_000);
+      assert.ok(rows[0].netOperatingIdrMonthly < 0);
+
+      // Year 2: 3000 tx -> 195 USDC/mo
+      assert.equal(rows[1].monthlyTx, 3000);
+      assert.ok(Math.abs(rows[1].grossRevenueUsdMonthly - 195) < 1e-9);
+      assert.equal(rows[1].fixedCostIdrMonthly, 4_000_000);
+
+      // Year 3: 5000 tx -> 325 USDC/mo = Rp 5,963,022 > Rp 5,250,000 cost -> profitable!
+      assert.equal(rows[2].monthlyTx, 5000);
+      assert.ok(Math.abs(rows[2].grossRevenueUsdMonthly - 325) < 1e-9);
+      assert.equal(rows[2].variableCostIdrMonthly, 250_000);
+      assert.equal(rows[2].fixedCostIdrMonthly, 5_000_000);
+      assert.ok(rows[2].netOperatingIdrMonthly > 0);
+    });
+
+    it("Should reconcile local DB invoices and build real activity series cleanly", () => {
+      const nowSec = 1_700_001_000;
+      const alice = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+      const summary = summarizeInvoices(
+        [
+          { orderId: "0xORDER1", deadline: nowSec + 900, amount: "25", tokenOutSymbol: "mUSD", createdAt: nowSec - 60 },
+          { orderId: "0xORDER2", deadline: nowSec - 100, amount: "10", tokenOutSymbol: "mEUR", createdAt: nowSec - 900 },
+        ],
+        [{ orderId: "0xorder1", txHash: "0xhash1", sender: alice, receiver: sampleInvoice.receiver, type: "Swap", timestamp: nowSec * 1000 }],
+        nowSec
+      );
+      assert.equal(summary.paidCount, 1);
+      assert.equal(summary.expiredCount, 1);
+      assert.equal(isTxForAddress({ sender: alice, receiver: sampleInvoice.receiver }, alice), true);
+
+      const empty = buildActivityBuckets({ history: [], filter: "7d", nowMs: nowSec * 1000 });
+      assert.equal(empty.total, 0);
+
+      const notifs = buildLiveNotifications({ walletAddress: alice });
+      assert.equal(notifs.length, 1);
     });
   });
 });

@@ -4,9 +4,9 @@ export const SEPOLIA_RPC_URL = "https://ethereum-sepolia-rpc.publicnode.com";
 export const SEPOLIA_EXPLORER_URL = "https://sepolia.etherscan.io";
 
 export const CONTRACT_ADDRESSES = {
-  // Existing live Sepolia V2 deployment (preserved for backward compatibility)
+  // Funded active Sepolia gateway pool
   CoinSwapPayment: "0x236D5D12241808ba9AB716c0bB410cCa30eA6923",
-  // Versioned V3 gateway with on-chain quote lock and fixed atomic fees
+  // Dedicated quote-lock & atomic fixed-fee gateway (optional env override when deployed separately)
   CoinSwapPaymentV3: process.env.NEXT_PUBLIC_V3_CONTRACT_ADDRESS || "",
   // Configurable Sepolia academic demo treasury (no private keys or real funds)
   DemoTreasury: process.env.NEXT_PUBLIC_DEMO_TREASURY_ADDRESS || "",
@@ -63,6 +63,12 @@ export function isV3GatewayConfigured() {
   return isValidDeployedAddress(CONTRACT_ADDRESSES.CoinSwapPaymentV3);
 }
 
+export function getActiveGatewayAddress() {
+  return isV3GatewayConfigured()
+    ? CONTRACT_ADDRESSES.CoinSwapPaymentV3
+    : CONTRACT_ADDRESSES.CoinSwapPayment;
+}
+
 export function findTokenByAddress(address) {
   if (!address) return TOKENS[0];
   const lower = String(address).toLowerCase();
@@ -94,6 +100,7 @@ export function formatTokenDualLabel(tokenOrAddress) {
 export const ERC20_ABI = [
   "function balanceOf(address owner) view returns (uint256)",
   "function approve(address spender, uint256 amount) returns (bool)",
+  "function transfer(address to, uint256 amount) returns (bool)",
   "function allowance(address owner, address spender) view returns (uint256)",
   "function symbol() view returns (string)",
   "function decimals() view returns (uint8)",

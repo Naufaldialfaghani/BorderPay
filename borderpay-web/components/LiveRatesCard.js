@@ -185,10 +185,10 @@ export default function LiveRatesCard() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-extrabold text-[#0B192C] tracking-tight">
-            Kurs Kontrak Mock & Simulator V3
+            Kurs Kontrak Mock & Simulator Quote
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
-            Rasio mock smart contract Sepolia ({isV3GatewayConfigured() ? "V3" : "V2 Baseline"}) untuk mUSD (USDC Mock), mEUR (ETH Mock), dan mJPY (LINK Mock).
+            Rasio mock smart contract Sepolia untuk mUSD (USDC Mock), mEUR (ETH Mock), dan mJPY (LINK Mock).
           </p>
         </div>
 
@@ -313,8 +313,7 @@ export default function LiveRatesCard() {
         )}
 
         <p className="text-[11px] text-slate-500 leading-relaxed">
-          Simulasi memakai aturan pembulatan ke atas (`ceil`) identik dengan{" "}
-          <code className="font-mono text-slate-700">CoinSwapPaymentV3.sol</code>. Setelah invoice didaftarkan, quote ini dikunci di Sepolia dan kebal terhadap perubahan kurs selanjutnya.
+          Simulasi memakai aturan pembulatan ke atas (`ceil`) sesuai smart contract Sepolia. Setelah invoice dibuat, quote pembayaran dikunci secara imutabel hingga masa berlaku invoice berakhir.
         </p>
       </div>
 
@@ -340,11 +339,10 @@ export default function LiveRatesCard() {
                 key={`${pair.in}-${pair.out}`}
                 type="button"
                 onClick={() => handleSelectPair(pair.in, pair.out)}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
-                  isSelected
-                    ? "bg-blue-50 border-blue-600 shadow-sm"
-                    : "glass-panel hover:bg-white/90"
-                }`}
+                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${isSelected
+                  ? "bg-blue-50 border-blue-600 shadow-sm"
+                  : "glass-panel hover:bg-white/90"
+                  }`}
               >
                 <div className="text-[11px] font-bold text-slate-600 mb-0.5">
                   {pair.in} → {pair.out}

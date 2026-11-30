@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import { QRCodeSVG } from "qrcode.react";
 import { getLocalInvoices, clearLocalInvoices } from "../lib/invoiceStore";
@@ -19,8 +19,14 @@ export default function InvoiceHistoryModal({
   const [showQrInline, setShowQrInline] = useState(false);
   const [sortNewestFirst, setSortNewestFirst] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [currentTimestamp] = useState(() => Math.floor(Date.now() / 1000));
+  const [currentTimestamp, setCurrentTimestamp] = useState(0);
   const [, setRefreshCount] = useState(0);
+
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      setCurrentTimestamp(Math.floor(Date.now() / 1000));
+    });
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -75,7 +81,7 @@ export default function InvoiceHistoryModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/45 backdrop-blur-md animate-fadeIn">
       <div className="relative w-full max-w-2xl max-h-[90dvh] rounded-3xl bg-white/95 backdrop-blur-xl border border-white shadow-2xl p-4 sm:p-6 text-slate-800 flex flex-col space-y-4 animate-modal-pop">
-        
+
         {/* Header (Matched to Figma Image 6) */}
         <div className="flex items-center justify-between pb-3 border-b border-slate-100">
           <div>
@@ -129,11 +135,10 @@ export default function InvoiceHistoryModal({
                   key={tab.id}
                   type="button"
                   onClick={() => setStatusFilter(tab.id)}
-                  className={`px-3 py-1 rounded-lg transition cursor-pointer ${
-                    statusFilter === tab.id
-                      ? "bg-white text-[#0B192C] shadow-2xs"
-                      : "text-slate-500 hover:text-slate-800"
-                  }`}
+                  className={`px-3 py-1 rounded-lg transition cursor-pointer ${statusFilter === tab.id
+                    ? "bg-white text-[#0B192C] shadow-2xs"
+                    : "text-slate-500 hover:text-slate-800"
+                    }`}
                 >
                   {tab.label}
                 </button>
@@ -213,14 +218,13 @@ export default function InvoiceHistoryModal({
                 const paid = isPaid(inv);
                 const expired = isExpired(inv);
                 const sym = inv.tokenOutSymbol || inv.tokenSymbol || "mUSD";
-                const isV3 = inv.version === 3;
                 const badgeShort = sym.slice(0, 2);
                 const badgeColor =
                   sym === "mUSD"
                     ? "bg-sky-50 text-sky-700"
                     : sym === "mEUR"
-                    ? "bg-teal-50 text-teal-700"
-                    : "bg-indigo-50 text-indigo-700";
+                      ? "bg-teal-50 text-teal-700"
+                      : "bg-indigo-50 text-indigo-700";
 
                 return (
                   <div
@@ -238,8 +242,8 @@ export default function InvoiceHistoryModal({
                               {inv.exactAmountOut || inv.amount}
                             </span>
                             <span className="text-xs font-bold text-slate-500">{sym}</span>
-                            <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${isV3 ? "bg-blue-50 text-blue-700" : "bg-slate-200 text-slate-700"}`}>
-                              {isV3 ? "V3 Terkunci" : "Legacy V2"}
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-blue-50 text-blue-700">
+                              Quote Terkunci
                             </span>
                           </div>
                           <p className="text-xs font-bold text-slate-700">{inv.memo || "Pembayaran Tagihan"}</p>
@@ -250,13 +254,12 @@ export default function InvoiceHistoryModal({
                       </div>
 
                       <span
-                        className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase ${
-                          paid
-                            ? "bg-blue-50 text-blue-700 border border-blue-200"
-                            : expired
+                        className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase ${paid
+                          ? "bg-blue-50 text-blue-700 border border-blue-200"
+                          : expired
                             ? "bg-slate-100 text-slate-500 border border-slate-200"
                             : "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                        }`}
+                          }`}
                       >
                         {paid ? "✓ Terbayar" : expired ? "‹ Kedaluwarsa" : "✓ Aktif"}
                       </span>

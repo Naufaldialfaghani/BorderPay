@@ -34,18 +34,17 @@ export default function CreateQrView({
   setMerchantName,
   onGenerate,
   walletAddress,
-  isSepoliaNetwork,
-  isV3Configured,
-  isRegistering,
-  registrationError,
-  registrationGasEstimate,
+  isOnChainLockMode = false,
+  isRegistering = false,
+  registrationError = "",
+  registrationGasEstimate = null,
   previewQuotes = [],
   issuedInvoice = null,
-  timeRemaining,
+  timeRemaining = 0,
   formatTimer,
   downloadQrCode,
   copyPaymentLink,
-  copiedLink,
+  copiedLink = false,
 }) {
   const toast = useToast();
   const [showStatePreviews, setShowStatePreviews] = useState(false);
@@ -70,7 +69,8 @@ export default function CreateQrView({
   );
 
   const receiverMismatchWithWallet = Boolean(
-    walletAddress &&
+    isOnChainLockMode &&
+      walletAddress &&
       receiver &&
       /^0x[a-fA-F0-9]{40}$/.test(receiver.trim()) &&
       receiver.trim().toLowerCase() !== walletAddress.toLowerCase()
@@ -106,29 +106,14 @@ export default function CreateQrView({
           Buat Invoice QR Terkunci
         </h1>
         <p className="text-xs sm:text-sm text-white/85 font-medium mt-0.5">
-          Kunci nominal tagihan dan quote antar-token mock di Sepolia V3 dengan biaya platform tetap.
+          Kunci nominal tagihan dan quote antar-token mock di Ethereum Sepolia Testnet dengan biaya platform tetap.
         </p>
       </div>
 
       {/* Main 2-Column Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
-        {/* Left Column: Registration Form & Locked Quote Preview */}
+        {/* Left Column: Invoice Form & Quote Preview */}
         <div className="lg:col-span-7 min-w-0 p-4 sm:p-6 lg:p-7 rounded-3xl glass-create-form space-y-5">
-          {!isV3Configured && (
-            <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-300 text-xs text-amber-900 space-y-1">
-              <p className="font-extrabold">Gateway CoinSwapPaymentV3 Belum Dikonfigurasi</p>
-              <p className="leading-relaxed text-[11px] text-amber-800">
-                Aplikasi ini tidak memakai kontrak V2 lama untuk penguncian quote. Jalankan skrip{" "}
-                <code className="font-mono bg-amber-100 px-1 rounded">deployV3.js</code> di{" "}
-                <code className="font-mono bg-amber-100 px-1 rounded">borderpay-contracts</code> dan isi{" "}
-                <code className="font-mono bg-amber-100 px-1 rounded">
-                  NEXT_PUBLIC_V3_CONTRACT_ADDRESS
-                </code>{" "}
-                untuk mengaktifkan registrasi on-chain di Sepolia.
-              </p>
-            </div>
-          )}
-
           <form onSubmit={onGenerate} className="space-y-4">
             {/* Alamat Penerima */}
             <div className="space-y-1.5">
@@ -156,12 +141,12 @@ export default function CreateQrView({
               {receiverMismatchWithWallet && (
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 font-medium">
                   Penerima berbeda dengan wallet aktif ({walletAddress.slice(0, 6)}...
-                  {walletAddress.slice(-4)}). Kontrak V3 mewajibkan pendaftar adalah pemilik wallet penerima atau registrar yang telah diberi izin.
+                  {walletAddress.slice(-4)}). Registrasi kontrak hanya mengizinkan wallet penerima atau registrar yang diberi otorisasi.
                 </p>
               )}
             </div>
 
-            {/* Nama Merchant (Opsional) */}
+            {/* Nama Merchant */}
             <div className="space-y-1.5">
               <label htmlFor="invoice-merchant" className="text-xs font-bold text-slate-800">
                 Nama merchant (opsional)
@@ -196,7 +181,7 @@ export default function CreateQrView({
                   className="w-full px-3.5 sm:px-4 py-2.5 rounded-2xl glass-sub-card text-xs font-extrabold text-[#0B192C] placeholder:text-slate-400 focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 focus:outline-none transition"
                 />
                 <span className="text-[10px] text-slate-600 block font-medium">
-                  Diterima utuh oleh merchant (mock maksimal 10,000)
+                  Diterima utuh oleh merchant (mock maks. 10,000)
                 </span>
               </div>
 
@@ -253,12 +238,12 @@ export default function CreateQrView({
               />
             </div>
 
-            {/* Masa Berlaku (5 & 15 menit utama) */}
+            {/* Masa Berlaku */}
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <label className="text-xs font-bold text-slate-800">Masa berlaku kunci harga</label>
                 <span className="text-[10px] text-slate-500 font-medium">
-                  Default: 15 menit (rekomendasi POS: 5–15 menit)
+                  Default 15 menit (rekomendasi POS: 5–15 menit)
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -284,13 +269,13 @@ export default function CreateQrView({
               </div>
             </div>
 
-            {/* Fixed Platform Fee Policy Summary + Quote Lock Table */}
+            {/* Fixed Platform Fee & Locked Quote Preview */}
             <div className="p-3.5 sm:p-4 rounded-2xl bg-white/80 border border-slate-200/80 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/70">
                 <div className="flex items-center gap-1.5">
                   <IconShieldCheck className="w-4 h-4 text-[#1951FC]" />
                   <span className="text-xs font-extrabold text-[#0B192C]">
-                    Pratinjau Quote & Biaya Platform Tetap (Policy v1)
+                    Pratinjau Quote Terkunci & Biaya Platform Tetap
                   </span>
                 </div>
                 <span className="text-[10px] font-bold text-slate-500">
@@ -335,17 +320,18 @@ export default function CreateQrView({
                 </p>
               )}
 
-              {/* Registration Gas Notice (shown BEFORE signing) */}
               <div className="pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-slate-600 font-semibold">
-                  Estimasi Gas Registrasi (Sepolia ETH):
+                  {isOnChainLockMode ? "Estimasi Gas Registrasi (Sepolia ETH):" : "Gas Sepolia ETH:"}
                 </span>
                 <span className="font-mono font-bold text-[#0B192C]">
-                  {registrationGasEstimate?.status === "READY"
-                    ? `~${registrationGasEstimate.gasCostEth} ETH (${registrationGasEstimate.gasUnits} gas)`
-                    : registrationGasEstimate?.status === "ESTIMATING"
-                    ? "Menghitung gas Sepolia..."
-                    : registrationGasEstimate?.reason || "Tersedia setelah wallet Sepolia & kontrak V3 siap"}
+                  {isOnChainLockMode
+                    ? registrationGasEstimate?.status === "READY"
+                      ? `~${registrationGasEstimate.gasCostEth} ETH (${registrationGasEstimate.gasUnits} gas)`
+                      : registrationGasEstimate?.status === "ESTIMATING"
+                      ? "Menghitung gas Sepolia..."
+                      : registrationGasEstimate?.reason || "Dihitung saat wallet siap"
+                    : "Dibayar terpisah saat customer checkout (~approve + settlement)"}
                 </span>
               </div>
             </div>
@@ -356,38 +342,36 @@ export default function CreateQrView({
               </div>
             )}
 
-            {/* Submit Button */}
+            {/* Submit Button (Always functional) */}
             <div className="pt-1">
               <button
                 type="submit"
-                disabled={isRegistering || !isV3Configured || !isSepoliaNetwork}
-                className="btn-press w-full py-3 rounded-2xl bg-[#1951FC] hover:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-500 text-white font-extrabold text-sm shadow-md shadow-blue-500/20 transition cursor-pointer"
+                disabled={isRegistering}
+                className="btn-press w-full py-3.5 rounded-2xl bg-[#1951FC] hover:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-500 text-white font-extrabold text-sm shadow-md shadow-blue-500/20 transition cursor-pointer"
               >
                 {isRegistering
-                  ? "Menandatangani & Mencatat di Sepolia..."
-                  : !isV3Configured
-                  ? "Gateway V3 Belum Dikonfigurasi"
-                  : !walletAddress
-                  ? "Hubungkan Wallet untuk Daftarkan Invoice"
-                  : !isSepoliaNetwork
-                  ? "Pindahkan Jaringan ke Sepolia Testnet"
-                  : "Daftarkan & Kunci Invoice On-Chain"}
+                  ? "Menyimpan & Mengunci Invoice..."
+                  : isOnChainLockMode
+                  ? "Daftarkan & Kunci Invoice On-Chain"
+                  : "Buat & Kunci Invoice QR"}
               </button>
               <p className="text-[11px] text-slate-600 text-center mt-2 font-medium">
-                QR hanya diterbitkan setelah registrasi berhasil dikonfirmasi oleh blockchain Sepolia V3.
+                {isOnChainLockMode
+                  ? "QR diterbitkan setelah transaksi registrasi dikonfirmasi oleh jaringan Sepolia."
+                  : "Quote di atas dikunci pada snapshot QR dan dilindungi checksum sebelum dibuka di checkout."}
               </p>
             </div>
           </form>
         </div>
 
-        {/* Right Column: Pre-Registration Empty State or Immutable Locked Snapshot Preview */}
+        {/* Right Column: Empty Pre-Issue State or Immutable Snapshot Card */}
         <div className="lg:col-span-5 min-w-0 rounded-3xl p-4 sm:p-6 lg:p-7 bg-gradient-to-b from-[#1951FC] via-[#1444E0] to-[#0B2CB1] text-white shadow-xl shadow-blue-900/20 space-y-5 relative overflow-hidden">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <div className="w-7 h-7 rounded-lg bg-white/20 backdrop-blur-md flex items-center justify-center font-extrabold text-xs text-white">
                 B
               </div>
-              <span className="font-extrabold text-base tracking-tight text-white">BorderPay V3</span>
+              <span className="font-extrabold text-base tracking-tight text-white">BorderPay</span>
             </div>
 
             <span
@@ -402,12 +386,12 @@ export default function CreateQrView({
               }`}
             >
               {!issuedInvoice
-                ? "BELUM TERDAFTAR"
+                ? "BELUM DITERBITKAN"
                 : isIssuedPaid
                 ? "SUDAH TERBAYAR"
                 : isIssuedExpired
                 ? "KEDALUWARSA"
-                : "TERKUNCI ON-CHAIN"}
+                : "QUOTE TERKUNCI"}
             </span>
           </div>
 
@@ -417,24 +401,25 @@ export default function CreateQrView({
                 <IconQrCode className="w-8 h-8" />
               </div>
               <div className="space-y-1.5">
-                <h2 className="text-base font-extrabold text-white">Menunggu Registrasi Invoice</h2>
+                <h2 className="text-base font-extrabold text-white">Siap Menerbitkan Invoice</h2>
                 <p className="text-xs text-blue-100/90 leading-relaxed max-w-xs mx-auto">
-                  Isi formulir di sebelah lalu konfirmasi transaksi registrasi di MetaMask. Setelah tercatat di kontrak V3, QR yang tidak dapat diubah akan muncul di sini.
+                  Isi detail penerima dan nominal tagihan di sebelah kiri lalu tekan{" "}
+                  <strong className="text-white">Buat & Kunci Invoice QR</strong> agar QR pembayaran siap dipindai.
                 </p>
               </div>
               <div className="pt-2 border-t border-white/15 text-[11px] font-mono text-blue-100">
-                Draft input saat ini: {amount || "0"} {selectedFormToken.displayName}
+                Draft input: {amount || "0"} {selectedFormToken.displayName}
               </div>
             </div>
           ) : (
             <>
               {isDraftDirty && (
                 <div className="p-3 rounded-2xl bg-amber-400/20 border border-amber-300/50 text-[11px] text-amber-50 font-semibold leading-snug">
-                  Formulir telah diubah, namun QR ini tetap mengunci snapshot invoice{" "}
+                  Formulir telah diubah, namun QR ini tetap mengunci invoice{" "}
                   <span className="font-mono underline">
                     {issuedInvoice.exactAmountOut} {issuedToken?.symbol}
                   </span>{" "}
-                  yang sudah terdaftar. Daftarkan invoice baru jika ingin nominal lain.
+                  yang sudah diterbitkan. Tekan Buat & Kunci ulang untuk invoice baru.
                 </div>
               )}
 
@@ -460,11 +445,12 @@ export default function CreateQrView({
                   {issuedInvoice.exactAmountOut} {issuedToken?.symbol}
                 </div>
                 <div className="text-[11px] font-bold text-blue-100">
-                  {issuedToken?.displayAlias} · Fixed Fee Policy {issuedInvoice.feePolicyVersion}
+                  {issuedToken?.displayAlias} · Fixed Fee ({SAME_TOKEN_FEE_USD_STR} /{" "}
+                  {CROSS_TOKEN_FEE_USD_STR} mUSD-eq)
                 </div>
               </div>
 
-              {/* Immutable Metadata Snapshot Rows */}
+              {/* Immutable Metadata Rows */}
               <div className="p-3.5 rounded-2xl bg-white/10 backdrop-blur-md border border-white/15 space-y-2 text-xs text-blue-100">
                 <div className="flex justify-between gap-2">
                   <span className="text-blue-200/80 shrink-0">Penerima</span>
@@ -490,14 +476,6 @@ export default function CreateQrView({
                   <span className="text-blue-200/80 shrink-0">Memo</span>
                   <span className="text-white font-medium truncate max-w-[170px]">
                     {issuedInvoice.memo || "Invoice BorderPay"}
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <span className="text-blue-200/80 shrink-0">Tx Registrasi</span>
-                  <span className="font-mono text-white truncate max-w-[170px]">
-                    {issuedInvoice.registrationTxHash
-                      ? `${issuedInvoice.registrationTxHash.slice(0, 8)}...`
-                      : "Confirmed"}
                   </span>
                 </div>
               </div>
@@ -535,7 +513,7 @@ export default function CreateQrView({
                 </div>
               </div>
 
-              {/* Actions bound strictly to issuedInvoice */}
+              {/* Actions */}
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="button"
@@ -561,7 +539,7 @@ export default function CreateQrView({
                 target="_blank"
                 className="btn-press block w-full py-3 rounded-2xl bg-white hover:bg-slate-100 text-[#1951FC] font-extrabold text-xs text-center shadow-md transition"
               >
-                Buka Halaman Checkout V3
+                Buka Halaman Pembayaran
               </Link>
             </>
           )}
@@ -573,8 +551,8 @@ export default function CreateQrView({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3 text-xs font-bold text-slate-600">
             <span>Status Invoice:</span>
-            <span className="text-slate-500">BELUM TERDAFTAR</span>
-            <span className="text-emerald-700">TERKUNCI ON-CHAIN</span>
+            <span className="text-slate-500">BELUM DITERBITKAN</span>
+            <span className="text-emerald-700">QUOTE TERKUNCI</span>
             <span className="text-amber-700">KEDALUWARSA</span>
             <span className="text-blue-700">SUDAH TERBAYAR</span>
           </div>
@@ -591,15 +569,15 @@ export default function CreateQrView({
         {showStatePreviews && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
-              <p className="font-bold text-slate-800">Terkunci On-Chain (V3)</p>
+              <p className="font-bold text-slate-800">Quote Terkunci</p>
               <p className="text-slate-600 mt-0.5">
-                Quote pembayaran semua token telah disimpan permanen di kontrak V3 hingga batas waktu berakhir, bebas perubahan form atau harga pasar CoinGecko.
+                Quote pembayaran semua token dikunci saat invoice diterbitkan dan tidak terpengaruh fluktuasi harga CoinGecko maupun editan formulir.
               </p>
             </div>
             <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200">
-              <p className="font-bold text-amber-900">Kedaluwarsa / Dibatalkan</p>
+              <p className="font-bold text-amber-900">Kedaluwarsa / Sudah Terbayar</p>
               <p className="text-amber-800 mt-0.5">
-                Kontrak V3 otomatis menolak pembayaran setelah melewati deadline atau dibatalkan merchant. Buat registrasi baru untuk melanjutkan.
+                Kontrak Sepolia menolak transaksi ganda maupun invoice yang sudah melewati batas waktu kedaluwarsa.
               </p>
             </div>
           </div>

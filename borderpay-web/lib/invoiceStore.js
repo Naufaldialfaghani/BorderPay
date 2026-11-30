@@ -1,18 +1,14 @@
-import { CONTRACT_ADDRESSES, SEPOLIA_CHAIN_ID_DECIMAL } from "../constants/contracts.js";
+import {
+  getActiveGatewayAddress,
+  SEPOLIA_CHAIN_ID_DECIMAL,
+} from "../constants/contracts.js";
 import { FEE_POLICY_VERSION } from "./feePolicy.js";
 
 /**
- * BorderPay — Local Invoice History & Session UI Cache
- *
- * IMPORTANT ARCHITECTURE NOTE:
- * Authoritative immutable invoice state and locked quotes live on Ethereum Sepolia
- * in CoinSwapPaymentV3. localStorage stores merchant history on this browser, and
- * sessionStorage holds an ephemeral UI cache keyed by (chainId, contract, orderId).
- * Browser storage and URL parameters are always treated as untrusted hints when
- * rendering or validating a V3 checkout.
+ * BorderPay — Local Invoice Snapshot Store & Session UI Cache
  */
 
-const STORAGE_KEY_V3 = "borderpay_local_invoices_v3";
+const STORAGE_KEY_SNAPSHOTS = "borderpay_local_invoices_v3";
 const STORAGE_KEY_LEGACY = "borderpay_local_invoices_v2";
 const SESSION_CACHE_PREFIX = "bp_inv_cache";
 
@@ -22,7 +18,7 @@ function hasWindow() {
 
 export function buildSessionInvoiceCacheKey(chainId, contractAddress, orderId) {
   const c = String(chainId || SEPOLIA_CHAIN_ID_DECIMAL).toLowerCase();
-  const g = String(contractAddress || CONTRACT_ADDRESSES.CoinSwapPaymentV3 || "").toLowerCase();
+  const g = String(contractAddress || getActiveGatewayAddress() || "").toLowerCase();
   const o = String(orderId || "").toLowerCase();
   return `${SESSION_CACHE_PREFIX}_${c}_${g}_${o}`;
 }
@@ -53,7 +49,7 @@ export function getCachedCheckoutInvoiceSnapshot(chainId, contractAddress, order
       typeof parsed !== "object" ||
       String(parsed.orderId || "").toLowerCase() !== String(orderId).toLowerCase() ||
       String(parsed.contractAddress || "").toLowerCase() !==
-        String(contractAddress).toLowerCase()
+      String(contractAddress).toLowerCase()
     ) {
       return null;
     }
@@ -63,15 +59,11 @@ export function getCachedCheckoutInvoiceSnapshot(chainId, contractAddress, order
   }
 }
 
-/**
- * Validates and freezes a normalized V3 immutable invoice snapshot record.
- * Token amounts remain serialized integer/decimal strings; no floating-point totals stored.
- */
 export function buildImmutableInvoiceSnapshot({
-  version = 3,
+  onChainRegistered = false,
   orderId,
   chainId = SEPOLIA_CHAIN_ID_DECIMAL,
-  contractAddress = CONTRACT_ADDRESSES.CoinSwapPaymentV3 || "",
+  contractAddress = getActiveGatewayAddress(),
   receiver,
   tokenOut,
   tokenOutSymbol,
@@ -90,15 +82,14 @@ export function buildImmutableInvoiceSnapshot({
   status = "ACTIVE",
   link = "",
 }) {
-  const snapshot = {
-    version,
+  return {
+    onChainRegistered: Boolean(onChainRegistered),
     orderId: String(orderId || ""),
     chainId: Number(chainId || SEPOLIA_CHAIN_ID_DECIMAL),
     contractAddress: String(contractAddress || ""),
     receiver: String(receiver || ""),
     tokenOut: String(tokenOut || ""),
     tokenOutSymbol: String(tokenOutSymbol || "mUSD"),
-    // Keep legacy `tokenSymbol` and `amount` fields for backwards display helpers
     tokenSymbol: String(tokenOutSymbol || "mUSD"),
     amount: String(exactAmountOut || "0"),
     exactAmountOut: String(exactAmountOut || "0"),
@@ -116,23 +107,20 @@ export function buildImmutableInvoiceSnapshot({
     status: String(status || "ACTIVE"),
     link: String(link || ""),
   };
-  return snapshot;
 }
 
 export function getLocalInvoices() {
   if (!hasWindow()) return [];
   try {
-    const rawV3 = window.localStorage.getItem(STORAGE_KEY_V3);
-    const rawLegacy = window.localStorage.getItem(STORAGE_KEY_LEGACY);
+    const rawPrimary = window.localStorage.getItem(STORAGE_KEY_SNAPSHOTS);
+    const rawFallback = window.localStorage.getItem(STORAGE_KEY_LEGACY);
 
-    const v3List = rawV3 ? JSON.parse(rawV3) : [];
-    const legacyList = rawLegacy ? JSON.parse(rawLegacy) : [];
+    const primaryList = rawPrimary ? JSON.parse(rawPrimary) : [];
+    const fallbackList = rawFallback ? JSON.parse(rawFallback) : [];
 
     const combined = [
-      ...(Array.isArray(v3List) ? v3List : []),
-      ...(Array.isArray(legacyList)
-        ? legacyList.map((item) => ({ ...item, version: item.version || 2 }))
-        : []),
+      ...(Array.isArray(primaryList) ? primaryList : []),
+      ...(Array.isArray(fallbackList) ? fallbackList : []),
     ];
 
     const seen = new Set();
@@ -153,7 +141,7 @@ export function getLocalInvoices() {
 export function saveLocalInvoice(invoice) {
   if (!hasWindow() || !invoice?.orderId) return;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY_V3);
+    const raw = window.localStorage.getItem(STORAGE_KEY_SNAPSHOTS);
     const existing = raw ? JSON.parse(raw) : [];
     const filtered = (Array.isArray(existing) ? existing : []).filter(
       (item) => String(item.orderId || "").toLowerCase() !== String(invoice.orderId).toLowerCase()
@@ -165,9 +153,9 @@ export function saveLocalInvoice(invoice) {
     };
 
     const updated = [record, ...filtered].slice(0, 60);
-    window.localStorage.setItem(STORAGE_KEY_V3, JSON.stringify(updated));
+    window.localStorage.setItem(STORAGE_KEY_SNAPSHOTS, JSON.stringify(updated));
 
-    if (record.version === 3 && record.contractAddress) {
+    if (record.contractAddress) {
       cacheCheckoutInvoiceSnapshot(record);
     }
   } catch (e) {
@@ -180,7 +168,7 @@ export function updateInvoiceStatus(orderId, status, extraFields = {}) {
   const target = String(orderId).toLowerCase();
   const nowSec = Math.floor(Date.now() / 1000);
 
-  for (const key of [STORAGE_KEY_V3, STORAGE_KEY_LEGACY]) {
+  for (const key of [STORAGE_KEY_SNAPSHOTS, STORAGE_KEY_LEGACY]) {
     try {
       const raw = window.localStorage.getItem(key);
       if (!raw) continue;
@@ -200,6 +188,6 @@ export function updateInvoiceStatus(orderId, status, extraFields = {}) {
 
 export function clearLocalInvoices() {
   if (!hasWindow()) return;
-  window.localStorage.removeItem(STORAGE_KEY_V3);
+  window.localStorage.removeItem(STORAGE_KEY_SNAPSHOTS);
   window.localStorage.removeItem(STORAGE_KEY_LEGACY);
 }

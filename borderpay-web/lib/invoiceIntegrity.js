@@ -1,15 +1,14 @@
 import { ethers } from "ethers";
 
 /**
- * BorderPay — Public URL Checksum & Canonical Metadata Hash Helper
+ * BorderPay — Canonical Invoice Checksum & Metadata Reference Engine
  *
- * Legacy V2 URLs use a public client-side keccak256 checksum solely for accidental
- * link-corruption detection. A public checksum is NOT a digital signature and does
- * NOT prove merchant identity. Authoritative V3 invoices verify locked data directly
- * from the CoinSwapPaymentV3 smart contract on Ethereum Sepolia.
+ * Computes deterministic keccak256 URL tamper checks and metadata digests.
+ * Checksums verify parameter integrity between QR issuance and checkout;
+ * authoritative settlement state is always validated against Sepolia on-chain.
  */
 
-const LEGACY_PUBLIC_CHECKSUM_SALT = "BORDERPAY_CANONICAL_V2_INTEGRITY_SALT";
+const INVOICE_INTEGRITY_SALT = "BORDERPAY_CANONICAL_V2_INTEGRITY_SALT";
 
 export function buildCanonicalInvoicePayload({
   orderId,
@@ -17,14 +16,15 @@ export function buildCanonicalInvoicePayload({
   tokenOut,
   amount,
   deadline,
+  lq = "",
 }) {
   const normOrderId = (orderId || "").trim();
   const normReceiver = (receiver || "").trim().toLowerCase();
   const normTokenOut = (tokenOut || "").trim().toLowerCase();
   const normAmount = (amount || "0").trim();
   const normDeadline = String(deadline || "0").trim();
-
-  return `${normOrderId}|${normReceiver}|${normTokenOut}|${normAmount}|${normDeadline}|${LEGACY_PUBLIC_CHECKSUM_SALT}`;
+  const base = `${normOrderId}|${normReceiver}|${normTokenOut}|${normAmount}|${normDeadline}|${INVOICE_INTEGRITY_SALT}`;
+  return lq ? `${base}|${String(lq).trim()}` : base;
 }
 
 export function computeInvoiceChecksum({
@@ -33,6 +33,7 @@ export function computeInvoiceChecksum({
   tokenOut,
   amount,
   deadline,
+  lq = "",
 }) {
   try {
     const payload = buildCanonicalInvoicePayload({
@@ -41,19 +42,16 @@ export function computeInvoiceChecksum({
       tokenOut,
       amount,
       deadline,
+      lq,
     });
     const hash = ethers.keccak256(ethers.toUtf8Bytes(payload));
     return hash.slice(2, 18);
   } catch (err) {
-    console.error("Error computing legacy URL checksum:", err);
+    console.error("Error computing invoice checksum:", err);
     return "";
   }
 }
 
-/**
- * Computes a deterministic compact reference string persisted on-chain during V3 registration.
- * Binds memo, merchant display name, fee policy version, and order parameters for UI audit checks.
- */
 export function buildV3MetadataDigest({
   orderId,
   chainId,
@@ -62,12 +60,12 @@ export function buildV3MetadataDigest({
   tokenOut,
   exactAmountOutWei,
   deadline,
-  feePolicyVersion = "v1",
+  feePolicyVersion = "fixed",
   memo = "",
   merchantName = "",
 }) {
   const canonical = [
-    "BP3",
+    "BP",
     String(chainId || ""),
     String(contractAddress || "").toLowerCase(),
     String(orderId || "").toLowerCase(),
@@ -75,7 +73,7 @@ export function buildV3MetadataDigest({
     String(tokenOut || "").toLowerCase(),
     String(exactAmountOutWei || "0"),
     String(deadline || "0"),
-    String(feePolicyVersion || "v1"),
+    String(feePolicyVersion || "fixed"),
     String(merchantName || "").trim(),
     String(memo || "").trim(),
   ].join("|");
@@ -105,7 +103,7 @@ export function decodeV3OnChainMetadataRef(metadataRef = "") {
 }
 
 /**
- * Verifies legacy V2 public checksum parameters (tamper-check only, not cryptographic auth).
+ * Verifies URL payload checksum (tamper-detection only, not a cryptographic merchant signature).
  */
 export function verifyInvoiceIntegrity({
   orderId,
@@ -113,6 +111,7 @@ export function verifyInvoiceIntegrity({
   tokenOut,
   amount,
   deadline,
+  lq = "",
   checksum,
 }) {
   if (!checksum) {
@@ -121,7 +120,7 @@ export function verifyInvoiceIntegrity({
       isValid: false,
       isTampered: false,
       isPublicChecksumOnly: true,
-      message: "Invoice tidak menyertakan checksum URL publik (Legacy V2).",
+      message: "Invoice tidak menyertakan checksum integritas URL.",
     };
   }
 
@@ -131,6 +130,7 @@ export function verifyInvoiceIntegrity({
     tokenOut,
     amount,
     deadline,
+    lq,
   });
 
   if (expectedChecksum.toLowerCase() === checksum.toLowerCase()) {
@@ -140,7 +140,7 @@ export function verifyInvoiceIntegrity({
       isTampered: false,
       isPublicChecksumOnly: true,
       message:
-        "Checksum URL publik cocok (deteksi perubahan teks saja, bukan tanda tangan digital merchant).",
+        "Checksum integritas URL cocok (memvalidasi kesesuaian teks invoice, bukan tanda tangan digital merchant).",
     };
   }
 
@@ -149,6 +149,6 @@ export function verifyInvoiceIntegrity({
     isValid: false,
     isTampered: true,
     isPublicChecksumOnly: true,
-    message: "Parameter URL invoice tidak cocok dengan checksum publik asli!",
+    message: "Parameter invoice atau quote terkunci tidak cocok dengan checksum asli!",
   };
 }

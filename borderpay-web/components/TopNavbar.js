@@ -96,7 +96,7 @@ export default function TopNavbar({
   const isSettingsActive = activeTab === "settings";
 
   return (
-    <header className="sticky top-0 z-40 w-full pt-3 px-3 sm:px-6 max-w-[1560px] mx-auto pointer-events-none">
+    <header className="relative z-40 w-full pt-3 px-3 sm:px-6 max-w-[1560px] mx-auto pointer-events-none">
       <div className="pointer-events-auto flex items-center justify-between gap-2 lg:gap-4 transition-all">
         {/* Left: Floating Brand Pill (Clicking goes straight to Overview) */}
         <button

@@ -10,7 +10,6 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
 
   if (!isOpen || !tx) return null;
 
-  const isV3 = tx.protocolVersion === "V3" || tx.version === 3;
   const explorerBase = `${SEPOLIA_EXPLORER_URL}/tx/${tx.txHash}`;
 
   const copyField = (val, id) => {
@@ -23,15 +22,12 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
   const copySummary = () => {
     const lines = [
       "BorderPay Settlement Receipt (Sepolia Testnet)",
-      `Protocol: ${isV3 ? "CoinSwapPaymentV3 (Locked Quote)" : "CoinSwapPayment V2 (Legacy)"}`,
       `Tx Hash: ${tx.txHash || "-"}`,
       `Order ID: ${tx.orderId || "-"}`,
       `Pair: ${tx.pair || "-"}`,
-      tx.principalIn
-        ? `Pokok Tagihan: ${tx.principalIn} ${tx.tokenInSymbol}`
-        : null,
+      tx.principalIn ? `Pokok Tagihan: ${tx.principalIn} ${tx.tokenInSymbol}` : null,
       tx.platformFee
-        ? `Biaya Platform Tetap: ${tx.platformFee} ${tx.tokenInSymbol} (${tx.feePolicyVersion || "v1"})`
+        ? `Biaya Platform Tetap: ${tx.platformFee} ${tx.tokenInSymbol}`
         : null,
       `Total Dibayar: ${tx.amountIn} ${tx.tokenInSymbol}`,
       `Diterima Merchant: ${tx.amountOut} ${tx.tokenOutSymbol}`,
@@ -75,13 +71,7 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
 
       ctx.fillStyle = "#1951FC";
       ctx.font = "bold 12px sans-serif";
-      ctx.fillText(
-        isV3
-          ? "SEPOLIA V3 LOCKED QUOTE & FIXED FEE RECEIPT"
-          : "SEPOLIA V2 LEGACY SETTLEMENT RECEIPT",
-        56,
-        100
-      );
+      ctx.fillText("SEPOLIA LOCKED QUOTE & FIXED FEE RECEIPT", 56, 100);
 
       ctx.fillStyle = "#ECFDF5";
       ctx.strokeStyle = "#A7F3D0";
@@ -103,7 +93,7 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
           ? [["Pokok Tagihan", `${tx.principalIn} ${tx.tokenInSymbol || ""}`]]
           : []),
         ...(tx.platformFee
-          ? [[`Biaya Platform (${tx.feePolicyVersion || "v1"})`, `${tx.platformFee} ${tx.tokenInSymbol || ""}`]]
+          ? [["Biaya Platform Tetap", `${tx.platformFee} ${tx.tokenInSymbol || ""}`]]
           : []),
         ["Diterima Merchant (Net)", `${tx.amountOut || "-"} ${tx.tokenOutSymbol || ""}`],
         [
@@ -153,7 +143,6 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-[#072a3a]/60 backdrop-blur-md">
       <div className="relative w-full max-w-md bg-white rounded-3xl p-4 sm:p-6 shadow-2xl space-y-4 text-slate-800 border border-white max-h-[90dvh] overflow-y-auto overflow-x-hidden">
-        {/* Top Confirmation Header */}
         <div className="text-center space-y-2 pt-1">
           <div className="w-11 h-11 rounded-full bg-emerald-50 border-4 border-emerald-100/70 text-emerald-700 flex items-center justify-center mx-auto">
             <IconCheck className="w-5 h-5" />
@@ -163,7 +152,7 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
               DIKONFIRMASI
             </span>
             <span className="px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200 text-[10px] font-extrabold uppercase">
-              {isV3 ? "V3 LOCKED QUOTE" : "LEGACY V2"}
+              LOCKED SETTLEMENT
             </span>
           </div>
           <h3 className="text-lg font-extrabold text-[#0B192C] tracking-tight">
@@ -172,7 +161,6 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
           <p className="text-xs text-slate-500">Bukti penyelesaian transaksi di Ethereum Sepolia Testnet</p>
         </div>
 
-        {/* Comparison Box */}
         <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="text-left min-w-0">
@@ -210,9 +198,7 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
               )}
               {tx.platformFee && (
                 <div className="flex justify-between gap-2">
-                  <span className="text-slate-500 font-sans">
-                    Biaya Platform ({tx.feePolicyVersion || "v1"})
-                  </span>
+                  <span className="text-slate-500 font-sans">Biaya Platform Tetap</span>
                   <span className="font-bold text-slate-800">
                     {tx.platformFee} {tx.tokenInSymbol}
                   </span>
@@ -222,7 +208,6 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
           )}
         </div>
 
-        {/* Key-Value Blockchain Evidence Rows */}
         <div className="space-y-2 text-xs">
           <div className="flex justify-between items-center gap-2">
             <span className="text-slate-500 font-medium">Pengirim</span>
@@ -320,7 +305,6 @@ export default function TransactionReceiptModal({ isOpen, onClose, tx }) {
           </div>
         </div>
 
-        {/* Actions */}
         <div className="space-y-2 pt-2 border-t border-slate-100">
           <div className="grid grid-cols-2 gap-2">
             <button

@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
-import { CONTRACT_ADDRESSES } from "../constants/contracts.js";
+import { CONTRACT_ADDRESSES, TOKENS, findTokenBySymbol } from "../constants/contracts.js";
 
-export const FEE_POLICY_VERSION = "v1";
+export const FEE_POLICY_VERSION = "fixed";
 export const FEE_POLICY_VERSION_NUMBER = 1;
 export const RATE_PRECISION = 10000n;
 export const TOKEN_DECIMALS = 18;
@@ -12,7 +12,7 @@ export const CROSS_TOKEN_FEE_USD_STR = "0.10";
 export const SAME_TOKEN_FEE_USD_WEI = ethers.parseUnits(SAME_TOKEN_FEE_USD_STR, TOKEN_DECIMALS);
 export const CROSS_TOKEN_FEE_USD_WEI = ethers.parseUnits(CROSS_TOKEN_FEE_USD_STR, TOKEN_DECIMALS);
 
-// Baseline Sepolia mock-contract pool rates (deployed in deployV2 / deployV3)
+// Baseline Sepolia mock-contract pool rates
 // Key format: `${tokenInLower}->${tokenOutLower}` scaled by RATE_PRECISION (10000 = 1.0000)
 const USD_LOWER = CONTRACT_ADDRESSES.mUSD.toLowerCase();
 const EUR_LOWER = CONTRACT_ADDRESSES.mEUR.toLowerCase();
@@ -105,9 +105,6 @@ export function formatScaledRate(rateScaled, maxDecimals = 4) {
   }
 }
 
-/**
- * Mirrors CoinSwapPaymentV3.quotePlatformFee in BigInt integer arithmetic.
- */
 export function calculatePlatformFeeWei({
   tokenInAddress,
   tokenOutAddress,
@@ -151,9 +148,6 @@ export function calculatePlatformFeeWei({
   };
 }
 
-/**
- * Mirrors CoinSwapPaymentV3._computeQuoteForPair in deterministic BigInt arithmetic.
- */
 export function computeLockedQuoteForToken({
   tokenInAddress,
   tokenOutAddress,
@@ -232,7 +226,7 @@ export function computeLockedQuoteForToken({
 }
 
 export function buildAllLockedQuotes({
-  tokens,
+  tokens = TOKENS,
   usdReferenceAddress = CONTRACT_ADDRESSES.mUSD,
   tokenOutAddress,
   exactAmountOutWei,
@@ -268,6 +262,53 @@ export function buildAllLockedQuotes({
   return { quotesByToken, supportedInputTokens };
 }
 
+/**
+ * Compact URL serializer for cross-device immutable quote snapshots.
+ * Format: "mUSD:principalWei:feeWei:lockedRate;mEUR:...;mJPY:..."
+ */
+export function encodeLockedQuotesParam(quotesByToken = {}, tokenOutAddress = "") {
+  const parts = [];
+  for (const tok of TOKENS) {
+    const q = quotesByToken[tok.address.toLowerCase()];
+    if (!q || !q.available) continue;
+    parts.push(`${tok.symbol}:${q.principalInWei}:${q.platformFeeWei}:${q.lockedRate}`);
+  }
+  return parts.join(";");
+}
+
+export function decodeLockedQuotesParam(rawParam = "", tokenOutAddress = "") {
+  if (!rawParam || typeof rawParam !== "string") return {};
+  const outLower = String(tokenOutAddress || "").toLowerCase();
+  const result = {};
+
+  for (const segment of rawParam.split(";")) {
+    const [sym, principalStr, feeStr, rateStr] = segment.split(":");
+    if (!sym || !principalStr || !feeStr || !rateStr) continue;
+    const tok = findTokenBySymbol(sym);
+    if (!tok) continue;
+    try {
+      const principal = BigInt(principalStr);
+      const fee = BigInt(feeStr);
+      const rate = BigInt(rateStr);
+      if (principal <= 0n || rate <= 0n) continue;
+      const inLower = tok.address.toLowerCase();
+      result[inLower] = {
+        tokenInAddress: tok.address,
+        isSameToken: Boolean(outLower) && inLower === outLower,
+        principalInWei: principal.toString(),
+        platformFeeWei: fee.toString(),
+        totalDebitWei: (principal + fee).toString(),
+        lockedRate: rate.toString(),
+        feeRateToUsd: "10000",
+        available: true,
+      };
+    } catch {
+      // Ignore malformed segment; integrity check rejects partial params cleanly
+    }
+  }
+  return result;
+}
+
 export function computeGasCostWei(gasUsed, effectiveGasPrice) {
   try {
     const used = BigInt(gasUsed ?? 0n);
@@ -287,10 +328,6 @@ export function formatEthGasWei(gasCostWei, maxDecimals = 6) {
   });
 }
 
-/**
- * Computes the hypothetical 3-year SaaS/POS fixed-fee revenue projections using BigInt-safe
- * deterministic arithmetic for scenario simulation only (not historical actuals).
- */
 export function computeHypotheticalBusinessProjections(config = BUSINESS_PROJECTION_REFERENCE) {
   const blendedFeeUsdPerTx =
     config.sameTokenShare * config.sameTokenFeeUsd + config.swapShare * config.swapFeeUsd;

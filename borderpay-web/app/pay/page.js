@@ -14,9 +14,16 @@ import {
   SEPOLIA_RPC_URL,
   SEPOLIA_EXPLORER_URL,
   findTokenByAddress,
+  isValidDeployedAddress,
+  getActiveGatewayAddress,
 } from "../../constants/contracts";
 import {
-  FEE_POLICY_VERSION,
+  DEFAULT_MOCK_CONTRACT_RATES,
+  SAME_TOKEN_FEE_USD_STR,
+  CROSS_TOKEN_FEE_USD_STR,
+  RATE_PRECISION,
+  computeLockedQuoteForToken,
+  decodeLockedQuotesParam,
   formatWeiAmount,
   formatScaledRate,
   computeGasCostWei,
@@ -74,7 +81,7 @@ function playPaymentSuccessChime() {
     osc1.stop(ctx.currentTime + 0.6);
     osc2.stop(ctx.currentTime + 0.6);
   } catch {
-    // Ignore audio context autoplay restrictions
+    // Ignore audio restrictions
   }
 }
 
@@ -82,33 +89,35 @@ function PaymentContent() {
   const searchParams = useSearchParams();
   const toast = useToast();
 
-  // Routing / Invoice query parameters (treated strictly as untrusted until verified on-chain)
   const versionParam = searchParams.get("v") || "";
-  const isV3Link = versionParam === "3";
+  const isDedicatedContractMode = versionParam === "3";
   const orderId = searchParams.get("orderId") || "";
+  const poolOrderId = orderId
+    ? ethers.isHexString(orderId, 32)
+      ? orderId
+      : ethers.id(orderId)
+    : "";
   const paramChainId = Number(searchParams.get("chainId") || SEPOLIA_CHAIN_ID_DECIMAL);
   const paramContractAddr =
-    searchParams.get("contract") ||
-    (isV3Link ? CONTRACT_ADDRESSES.CoinSwapPaymentV3 : CONTRACT_ADDRESSES.CoinSwapPayment);
-  const legacyReceiver = searchParams.get("receiver") || "";
-  const legacyTokenOutAddr = searchParams.get("tokenOut") || TOKENS[0].address;
-  const legacyAmountOut = searchParams.get("amount") || "0";
-  const legacyDeadline = parseInt(searchParams.get("deadline") || "0", 10);
+    searchParams.get("contract") || getActiveGatewayAddress();
+  const paramReceiver = searchParams.get("receiver") || "";
+  const paramTokenOutAddr = searchParams.get("tokenOut") || TOKENS[0].address;
+  const paramAmountOut = searchParams.get("amount") || "0";
+  const paramDeadline = parseInt(searchParams.get("deadline") || "0", 10);
+  const paramLq = searchParams.get("lq") || "";
   const paramMemo = searchParams.get("memo") || "";
   const paramMerchant = searchParams.get("merchant") || "";
-  const legacyChecksum = searchParams.get("checksum") || "";
+  const paramChecksum = searchParams.get("checksum") || "";
 
-  // Authoritative Invoice & Quote State
-  const [invoiceLoadState, setInvoiceLoadState] = useState(
-    isV3Link ? "LOADING" : "LEGACY_READY"
-  );
+  // Authoritative Invoice & Locked Quote State
+  const [invoiceLoadState, setInvoiceLoadState] = useState("LOADING");
   const [invoiceLoadError, setInvoiceLoadError] = useState("");
   const [authoritativeInvoice, setAuthoritativeInvoice] = useState(null);
   const [lockedQuotesMap, setLockedQuotesMap] = useState({});
-  const [treasuryAddress, setTreasuryAddress] = useState("");
-  const [legacyIntegrity, setLegacyIntegrity] = useState({
+  const [treasuryAddress, setTreasuryAddress] = useState(CONTRACT_ADDRESSES.DemoTreasury || "");
+  const [urlIntegrity, setUrlIntegrity] = useState({
     status: "CHECKING",
-    isValid: false,
+    isValid: true,
     isTampered: false,
     message: "",
   });
@@ -116,27 +125,23 @@ function PaymentContent() {
   // Wallet & Selection State
   const [walletAddress, setWalletAddress] = useState("");
   const [chainId, setChainId] = useState("");
-  const [tokenInAddr, setTokenInAddr] = useState(TOKENS[0].address);
+  const [tokenInAddr, setTokenInAddr] = useState(paramTokenOutAddr || TOKENS[0].address);
   const [balancesWei, setBalancesWei] = useState({});
   const [ethBalanceWei, setEthBalanceWei] = useState(0n);
 
-  // Legacy V2 Un-locked Quote State (used only when opening a V2 link)
-  const [legacyQuoteWei, setLegacyQuoteWei] = useState({
-    principalInWei: 0n,
-    lockedRate: "10000",
-    error: "",
-  });
+  // Fallback contract rate if opening an external URL without locked quote params
+  const [fallbackPoolQuoteWei, setFallbackPoolQuoteWei] = useState(null);
 
-  // Gas Estimation (only RPC-estimated, never fabricated)
+  // RPC Gas Estimation (separate from fixed platform fee, never fabricated constant)
   const [gasEstimateState, setGasEstimateState] = useState({
-    status: "IDLE", // IDLE | ESTIMATING | READY | NEEDS_APPROVAL | UNAVAILABLE
+    status: "IDLE",
     gasCostWei: 0n,
     gasUnits: "",
     note: "",
   });
 
   // Execution & Receipt State
-  const [status, setStatus] = useState("IDLE"); // IDLE | APPROVING | SWAPPING | SUCCESS | ERROR
+  const [status, setStatus] = useState("IDLE");
   const [txHash, setTxHash] = useState("");
   const [approvalTxHash, setApprovalTxHash] = useState("");
   const [confirmedReceipt, setConfirmedReceipt] = useState(null);
@@ -145,104 +150,155 @@ function PaymentContent() {
   const [isApproved, setIsApproved] = useState(false);
   const [isAlreadySettledOnChain, setIsAlreadySettledOnChain] = useState(false);
 
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [nowSec, setNowSec] = useState(0);
   const [copiedOrder, setCopiedOrder] = useState(false);
   const [isAssetModalOpen, setIsAssetModalOpen] = useState(false);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
 
-  // Resolved invoice properties (authoritative V3 overrides untrusted URL hints)
-  const effectiveReceiver = isV3Link
+  const effectiveReceiver = isDedicatedContractMode
     ? authoritativeInvoice?.receiver || ""
-    : legacyReceiver;
-  const effectiveTokenOutAddr = isV3Link
+    : paramReceiver;
+  const effectiveTokenOutAddr = isDedicatedContractMode
     ? authoritativeInvoice?.tokenOut || TOKENS[0].address
-    : legacyTokenOutAddr;
-  const effectiveAmountOut = isV3Link
+    : paramTokenOutAddr;
+  const effectiveAmountOut = isDedicatedContractMode
     ? authoritativeInvoice?.exactAmountOut || "0"
-    : legacyAmountOut;
-  const effectiveAmountOutWei = isV3Link
+    : paramAmountOut;
+  const effectiveAmountOutWei = isDedicatedContractMode
     ? BigInt(authoritativeInvoice?.exactAmountOutWei || "0")
     : (() => {
         try {
-          return ethers.parseUnits(legacyAmountOut || "0", 18);
+          return ethers.parseUnits(paramAmountOut || "0", 18);
         } catch {
           return 0n;
         }
       })();
-  const effectiveDeadline = isV3Link
+  const effectiveDeadline = isDedicatedContractMode
     ? Number(authoritativeInvoice?.deadline || 0)
-    : legacyDeadline;
-  const effectiveMemo = isV3Link
-    ? authoritativeInvoice?.memo || "Pembayaran Invoice BorderPay V3"
+    : paramDeadline;
+  const effectiveMemo = isDedicatedContractMode
+    ? authoritativeInvoice?.memo || "Pembayaran Invoice BorderPay"
     : paramMemo || "Pembayaran Tagihan BorderPay";
-  const effectiveMerchantName = isV3Link
+  const effectiveMerchantName = isDedicatedContractMode
     ? authoritativeInvoice?.merchantName || paramMerchant
     : paramMerchant;
 
   const tokenOutInfo = findTokenByAddress(effectiveTokenOutAddr);
   const tokenInInfo = findTokenByAddress(tokenInAddr);
 
-  const isExpired = Boolean(effectiveDeadline > 0 && nowSec > effectiveDeadline);
+  const isExpired = Boolean(nowSec > 0 && effectiveDeadline > 0 && nowSec > effectiveDeadline);
   const timeRemaining =
-    effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - nowSec) : 0;
+    nowSec > 0 && effectiveDeadline > 0 ? Math.max(0, effectiveDeadline - nowSec) : 0;
   const isCancelled = Boolean(authoritativeInvoice?.cancelled);
   const isWrongNetwork = Boolean(
     walletAddress && chainId && chainId.toLowerCase() !== SEPOLIA_CHAIN_ID.toLowerCase()
   );
 
-  // Active Locked Quote (for V3) or Un-locked Estimate (for Legacy V2)
-  const activeV3Quote = isV3Link ? lockedQuotesMap[tokenInAddr.toLowerCase()] || null : null;
+  // Selected quote comes strictly from locked map first, else contract pool fallback
+  const lockedQuote =
+    lockedQuotesMap[tokenInAddr.toLowerCase()] || fallbackPoolQuoteWei || null;
 
-  const activePrincipalInWei = isV3Link
-    ? BigInt(activeV3Quote?.principalInWei || "0")
-    : legacyQuoteWei.principalInWei;
-  const activePlatformFeeWei = isV3Link
-    ? BigInt(activeV3Quote?.platformFeeWei || "0")
-    : 0n;
-  const activeTotalDebitWei = isV3Link
-    ? BigInt(activeV3Quote?.totalDebitWei || "0")
-    : legacyQuoteWei.principalInWei;
-  const activeRateScaled = isV3Link
-    ? activeV3Quote?.lockedRate || "10000"
-    : legacyQuoteWei.lockedRate;
+  const activePrincipalInWei = BigInt(lockedQuote?.principalInWei || "0");
+  const activePlatformFeeWei = BigInt(lockedQuote?.platformFeeWei || "0");
+  const activeTotalDebitWei = BigInt(lockedQuote?.totalDebitWei || "0");
+  const activeRateScaled = lockedQuote?.lockedRate || "10000";
 
   const isSameToken =
     tokenInAddr.toLowerCase() === effectiveTokenOutAddr.toLowerCase();
 
-  // Countdown tick
+  // Required token pull for settlement transaction on selected gateway
+  const hasExplicitDemoTreasury =
+    isValidDeployedAddress(CONTRACT_ADDRESSES.DemoTreasury) &&
+    CONTRACT_ADDRESSES.DemoTreasury.toLowerCase() !== walletAddress.toLowerCase();
+  const requiredSpenderAllowanceWei = isDedicatedContractMode
+    ? activeTotalDebitWei
+    : activePrincipalInWei;
+
+  // Client-only clock initialization and countdown ticker (avoids SSR hydration mismatch)
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 1000);
-    return () => clearInterval(timer);
+    const syncTime = () => setNowSec(Math.floor(Date.now() / 1000));
+    const t0 = setTimeout(syncTime, 0);
+    const interval = setInterval(syncTime, 1000);
+    return () => {
+      clearTimeout(t0);
+      clearInterval(interval);
+    };
   }, []);
 
-  // 1. Load Authoritative Invoice Data from Sepolia V3 Contract (or Legacy V2 Integrity)
+  // 1. Load & Verify Invoice (On-chain storage when dedicated contract, else checksum-locked snapshot + Sepolia status check)
   const loadAuthoritativeInvoice = useCallback(async () => {
-    if (!isV3Link) {
+    if (!isDedicatedContractMode) {
       const check = verifyInvoiceIntegrity({
         orderId,
-        receiver: legacyReceiver,
-        tokenOut: legacyTokenOutAddr,
-        amount: legacyAmountOut,
-        deadline: legacyDeadline,
-        checksum: legacyChecksum,
+        receiver: paramReceiver,
+        tokenOut: paramTokenOutAddr,
+        amount: paramAmountOut,
+        deadline: paramDeadline,
+        lq: paramLq,
+        checksum: paramChecksum,
       });
-      setLegacyIntegrity(check);
-      setInvoiceLoadState("LEGACY_READY");
+      setUrlIntegrity(check);
 
-      if (orderId && ethers.isHexString(orderId, 32)) {
+      const cached = getCachedCheckoutInvoiceSnapshot(
+        paramChainId,
+        paramContractAddr,
+        orderId
+      );
+
+      let decodedMap = decodeLockedQuotesParam(paramLq, paramTokenOutAddr);
+      if (Object.keys(decodedMap).length === 0 && cached?.lockedQuotes) {
+        decodedMap = cached.lockedQuotes;
+      }
+
+      // If no embedded locked quotes exist on older links, synthesize baseline deterministically
+      if (Object.keys(decodedMap).length === 0) {
+        try {
+          const outWei = ethers.parseUnits(paramAmountOut || "0", 18);
+          if (outWei > 0n) {
+            const usdLower = CONTRACT_ADDRESSES.mUSD.toLowerCase();
+            const outLower = paramTokenOutAddr.toLowerCase();
+            const built = {};
+            for (const tok of TOKENS) {
+              const inLower = tok.address.toLowerCase();
+              const rOut =
+                inLower === outLower
+                  ? RATE_PRECISION
+                  : DEFAULT_MOCK_CONTRACT_RATES[`${inLower}->${outLower}`] ?? 0n;
+              const rUsd =
+                inLower === usdLower
+                  ? RATE_PRECISION
+                  : DEFAULT_MOCK_CONTRACT_RATES[`${inLower}->${usdLower}`] ?? 0n;
+              const q = computeLockedQuoteForToken({
+                tokenInAddress: tok.address,
+                tokenOutAddress: paramTokenOutAddr,
+                exactAmountOutWei: outWei,
+                rateInToOut: rOut,
+                rateInToUsd: rUsd,
+              });
+              if (q.available) built[inLower] = q;
+            }
+            decodedMap = built;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      setLockedQuotesMap(decodedMap);
+      setInvoiceLoadState("LOCKED");
+
+      if (poolOrderId && ethers.isHexString(poolOrderId, 32)) {
         try {
           const rpcProvider = new ethers.JsonRpcProvider(SEPOLIA_RPC_URL);
-          const v2 = new ethers.Contract(
+          const poolGw = new ethers.Contract(
             CONTRACT_ADDRESSES.CoinSwapPayment,
             SWAP_ABI,
             rpcProvider
           );
-          const settled = await v2.isOrderProcessed(orderId);
+          const settled = await poolGw.isOrderProcessed(poolOrderId);
           setIsAlreadySettledOnChain(Boolean(settled));
         } catch {
-          // Non-fatal check
+          // Non-fatal RPC read fallback
         }
       }
       return;
@@ -251,21 +307,20 @@ function PaymentContent() {
     if (paramChainId !== SEPOLIA_CHAIN_ID_DECIMAL) {
       setInvoiceLoadState("WRONG_CHAIN");
       setInvoiceLoadError(
-        `Invoice ditujukan untuk chain ID ${paramChainId}, sedangkan prototype ini berjalan di Sepolia (${SEPOLIA_CHAIN_ID_DECIMAL}).`
+        `Invoice ditujukan untuk jaringan ID ${paramChainId}, sedangkan aplikasi berjalan di Sepolia (${SEPOLIA_CHAIN_ID_DECIMAL}).`
       );
       return;
     }
 
     if (!ethers.isHexString(orderId, 32) || !ethers.isAddress(paramContractAddr)) {
       setInvoiceLoadState("INVALID");
-      setInvoiceLoadError("Parameter Order ID atau alamat kontrak V3 pada QR tidak valid.");
+      setInvoiceLoadError("Parameter Order ID atau alamat kontrak pada QR tidak valid.");
       return;
     }
 
     setInvoiceLoadState("LOADING");
     setInvoiceLoadError("");
 
-    // Ephemeral session cache solely to speed initial metadata while RPC validates contract storage
     const cached = getCachedCheckoutInvoiceSnapshot(
       paramChainId,
       paramContractAddr,
@@ -277,12 +332,12 @@ function PaymentContent() {
 
     try {
       const rpcProvider = new ethers.JsonRpcProvider(SEPOLIA_RPC_URL);
-      const v3 = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, rpcProvider);
+      const gw = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, rpcProvider);
 
       const [inv, quotesTuple, treasAddr] = await Promise.all([
-        v3.getInvoice(orderId),
-        v3.getLockedQuotesForInvoice(orderId),
-        v3.treasury().catch(() => ""),
+        gw.getInvoice(orderId),
+        gw.getLockedQuotesForInvoice(orderId),
+        gw.treasury().catch(() => ""),
       ]);
 
       if (!inv || !inv.exists) {
@@ -290,7 +345,7 @@ function PaymentContent() {
         setLockedQuotesMap({});
         setInvoiceLoadState("NOT_FOUND");
         setInvoiceLoadError(
-          "Invoice ini tidak terdaftar di kontrak CoinSwapPaymentV3 Sepolia. Transaksi diblokir demi keamanan."
+          "Invoice ini belum terdaftar di kontrak Sepolia. Transaksi dinonaktifkan."
         );
         return;
       }
@@ -315,7 +370,6 @@ function PaymentContent() {
       }
 
       const decodedMeta = decodeV3OnChainMetadataRef(inv.metadataRef);
-      const exactAmountStr = ethers.formatUnits(inv.exactAmountOut, 18);
       const cleanDisplayAmount = formatWeiAmount(inv.exactAmountOut, {
         maxFractionDigits: 6,
         minFractionDigits: 2,
@@ -323,7 +377,7 @@ function PaymentContent() {
       });
 
       const snapshot = {
-        version: 3,
+        onChainRegistered: true,
         orderId: inv.orderId,
         chainId: SEPOLIA_CHAIN_ID_DECIMAL,
         contractAddress: paramContractAddr,
@@ -332,47 +386,43 @@ function PaymentContent() {
         tokenOutSymbol: findTokenByAddress(inv.tokenOut).symbol,
         exactAmountOut: cleanDisplayAmount,
         exactAmountOutWei: inv.exactAmountOut.toString(),
-        rawExactAmountStr: exactAmountStr,
         createdAt: Number(inv.createdAt),
         deadline: Number(inv.deadline),
-        feePolicyVersion: `v${Number(inv.feePolicyVersion || 1)}`,
-        memo: decodedMeta.memo || cached?.memo || paramMemo || "Pembayaran Invoice V3",
+        memo: decodedMeta.memo || cached?.memo || paramMemo || "Pembayaran Invoice BorderPay",
         merchantName: decodedMeta.merchantName || cached?.merchantName || paramMerchant || "",
         supportedInputTokens: supportedTokens,
         lockedQuotes: mappedQuotes,
         settled: Boolean(inv.settled),
         cancelled: Boolean(inv.cancelled),
-        settledTokenIn: inv.settledTokenIn,
-        settledPrincipalIn: inv.settledPrincipalIn?.toString() || "0",
-        settledFeeIn: inv.settledFeeIn?.toString() || "0",
-        settledAt: Number(inv.settledAt || 0),
         status: inv.settled ? "PAID" : inv.cancelled ? "CANCELLED" : "ACTIVE",
       };
 
       setAuthoritativeInvoice(snapshot);
       setLockedQuotesMap(mappedQuotes);
-      setTreasuryAddress(treasAddr || "");
+      setTreasuryAddress(treasAddr || CONTRACT_ADDRESSES.DemoTreasury || "");
       setIsAlreadySettledOnChain(Boolean(inv.settled));
       setTokenInAddr(inv.tokenOut);
       cacheCheckoutInvoiceSnapshot(snapshot);
       setInvoiceLoadState("LOCKED");
     } catch (err) {
-      console.error("V3 invoice verification failed:", err);
+      console.error("Invoice verification failed:", err);
       setInvoiceLoadState("ERROR");
       setInvoiceLoadError(
         "Gagal memverifikasi invoice dari jaringan Ethereum Sepolia. Coba muat ulang halaman."
       );
     }
   }, [
-    isV3Link,
+    isDedicatedContractMode,
     orderId,
+    poolOrderId,
     paramChainId,
     paramContractAddr,
-    legacyReceiver,
-    legacyTokenOutAddr,
-    legacyAmountOut,
-    legacyDeadline,
-    legacyChecksum,
+    paramReceiver,
+    paramTokenOutAddr,
+    paramAmountOut,
+    paramDeadline,
+    paramLq,
+    paramChecksum,
     paramMemo,
     paramMerchant,
   ]);
@@ -387,47 +437,52 @@ function PaymentContent() {
     };
   }, [loadAuthoritativeInvoice]);
 
-  // 2. For Legacy V2 Links ONLY: fetch dynamic V2 contract quote (never used for V3 locked invoices)
+  // Fallback RPC quote only if token wasn't present in locked map
   useEffect(() => {
-    if (isV3Link) return;
+    if (isDedicatedContractMode || lockedQuotesMap[tokenInAddr.toLowerCase()]) {
+      setFallbackPoolQuoteWei(null);
+      return;
+    }
     let active = true;
-    const fetchLegacyQuote = async () => {
+    const fetchFallback = async () => {
       try {
-        const outWei = ethers.parseUnits(legacyAmountOut || "0", 18);
+        const outWei = ethers.parseUnits(paramAmountOut || "0", 18);
         if (outWei <= 0n) return;
-        if (tokenInAddr.toLowerCase() === legacyTokenOutAddr.toLowerCase()) {
-          if (active) setLegacyQuoteWei({ principalInWei: outWei, lockedRate: "10000", error: "" });
-          return;
-        }
         const provider = new ethers.JsonRpcProvider(SEPOLIA_RPC_URL);
-        const v2 = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, provider);
-        const [reqInWei, rate] = await Promise.all([
-          v2.quoteRequiredIn(tokenInAddr, legacyTokenOutAddr, outWei),
-          v2.mockRates(tokenInAddr, legacyTokenOutAddr),
+        const poolGw = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, provider);
+        const isSame = tokenInAddr.toLowerCase() === paramTokenOutAddr.toLowerCase();
+        const [reqIn, rateOut, rateUsd] = await Promise.all([
+          isSame ? outWei : poolGw.quoteRequiredIn(tokenInAddr, paramTokenOutAddr, outWei),
+          isSame ? RATE_PRECISION : poolGw.mockRates(tokenInAddr, paramTokenOutAddr),
+          tokenInAddr.toLowerCase() === CONTRACT_ADDRESSES.mUSD.toLowerCase()
+            ? RATE_PRECISION
+            : poolGw.mockRates(tokenInAddr, CONTRACT_ADDRESSES.mUSD),
         ]);
+        const calc = computeLockedQuoteForToken({
+          tokenInAddress: tokenInAddr,
+          tokenOutAddress: paramTokenOutAddr,
+          exactAmountOutWei: outWei,
+          rateInToOut: BigInt(rateOut),
+          rateInToUsd: BigInt(rateUsd),
+        });
         if (active) {
-          setLegacyQuoteWei({
-            principalInWei: BigInt(reqInWei),
-            lockedRate: rate.toString(),
-            error: "",
+          setFallbackPoolQuoteWei({
+            ...calc,
+            principalInWei: BigInt(reqIn).toString(),
+            totalDebitWei: (BigInt(reqIn) + BigInt(calc.platformFeeWei || "0")).toString(),
           });
         }
       } catch {
-        if (active) {
-          setLegacyQuoteWei((prev) => ({
-            ...prev,
-            error: "Rate kontrak V2 tidak tersedia untuk pasangan token ini.",
-          }));
-        }
+        // Handled cleanly via baseline
       }
     };
-    fetchLegacyQuote();
+    fetchFallback();
     return () => {
       active = false;
     };
-  }, [isV3Link, tokenInAddr, legacyTokenOutAddr, legacyAmountOut]);
+  }, [isDedicatedContractMode, lockedQuotesMap, tokenInAddr, paramTokenOutAddr, paramAmountOut]);
 
-  // 3. Wallet Sync & Balances (pure Wei precision)
+  // 2. Wallet Sync & Balances
   const syncWalletBalancesAndAllowance = useCallback(
     async (addr, currentChain) => {
       if (!addr || !window.ethereum) return;
@@ -455,14 +510,14 @@ function PaymentContent() {
         );
         setBalancesWei(nextBals);
 
-        if (activeTotalDebitWei > 0n) {
-          const targetSpender = isV3Link
+        if (requiredSpenderAllowanceWei > 0n) {
+          const targetSpender = isDedicatedContractMode
             ? paramContractAddr
             : CONTRACT_ADDRESSES.CoinSwapPayment;
           if (ethers.isAddress(targetSpender)) {
             const tokenContract = new ethers.Contract(tokenInAddr, ERC20_ABI, provider);
             const allowance = await tokenContract.allowance(addr, targetSpender);
-            if (BigInt(allowance) >= activeTotalDebitWei) {
+            if (BigInt(allowance) >= requiredSpenderAllowanceWei) {
               setIsApprovalRequired(false);
               setIsApproved(true);
             } else {
@@ -475,7 +530,7 @@ function PaymentContent() {
         console.warn("Balance/allowance sync warning:", err);
       }
     },
-    [activeTotalDebitWei, isV3Link, paramContractAddr, tokenInAddr]
+    [requiredSpenderAllowanceWei, isDedicatedContractMode, paramContractAddr, tokenInAddr]
   );
 
   useEffect(() => {
@@ -490,7 +545,7 @@ function PaymentContent() {
           await syncWalletBalancesAndAllowance(accounts[0], cid);
         }
       } catch {
-        // Ignore silent read restrictions
+        // Ignore
       }
     };
     init();
@@ -547,11 +602,11 @@ function PaymentContent() {
     }
   };
 
-  // 4. RPC Gas Estimation (separate from fixed platform fee, never fabricated constant)
+  // 3. RPC Gas Estimation (separate from fixed platform fee, never fabricated constant)
   useEffect(() => {
     let active = true;
     const estimateGas = async () => {
-      if (!walletAddress || isWrongNetwork || activeTotalDebitWei <= 0n || !orderId) {
+      if (!walletAddress || isWrongNetwork || requiredSpenderAllowanceWei <= 0n || !orderId) {
         if (active) {
           setGasEstimateState({
             status: "UNAVAILABLE",
@@ -575,7 +630,7 @@ function PaymentContent() {
             status: "NEEDS_APPROVAL",
             gasCostWei: 0n,
             gasUnits: "",
-            note: "Estimasi gas settlement dihitung penuh setelah langkah Approve token disetujui.",
+            note: "Estimasi gas settlement dihitung penuh setelah persetujuan allowance token.",
           });
         }
         return;
@@ -589,17 +644,17 @@ function PaymentContent() {
         const gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
 
         let estimatedUnits = 0n;
-        if (isV3Link) {
-          const v3 = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, signer);
-          estimatedUnits = await v3.payRegisteredInvoice.estimateGas(orderId, tokenInAddr);
+        if (isDedicatedContractMode) {
+          const gw = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, signer);
+          estimatedUnits = await gw.payRegisteredInvoice.estimateGas(orderId, tokenInAddr);
         } else {
-          const v2 = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, signer);
-          estimatedUnits = await v2.payOrSwap.estimateGas(
-            orderId,
+          const poolGw = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, signer);
+          estimatedUnits = await poolGw.payOrSwap.estimateGas(
+            poolOrderId,
             tokenInAddr,
             effectiveTokenOutAddr,
             effectiveReceiver,
-            activeTotalDebitWei,
+            activePrincipalInWei,
             effectiveAmountOutWei,
             effectiveDeadline
           );
@@ -620,7 +675,7 @@ function PaymentContent() {
             status: "UNAVAILABLE",
             gasCostWei: 0n,
             gasUnits: "",
-            note: "Simulasi gas belum dapat dihitung (periksa saldo/likuiditas pool Sepolia).",
+            note: "Simulasi gas akan dihitung otomatis saat konfirmasi di MetaMask.",
           });
         }
       }
@@ -632,30 +687,37 @@ function PaymentContent() {
   }, [
     walletAddress,
     isWrongNetwork,
-    activeTotalDebitWei,
+    requiredSpenderAllowanceWei,
     orderId,
+    poolOrderId,
     isExpired,
     isAlreadySettledOnChain,
     isCancelled,
     isApprovalRequired,
     isApproved,
-    isV3Link,
+    isDedicatedContractMode,
     paramContractAddr,
     tokenInAddr,
     effectiveTokenOutAddr,
     effectiveReceiver,
+    activePrincipalInWei,
     effectiveAmountOutWei,
     effectiveDeadline,
   ]);
 
   const selectedBalanceWei = balancesWei[tokenInAddr.toLowerCase()] ?? 0n;
-  const isBalanceSufficient = !walletAddress || selectedBalanceWei >= activeTotalDebitWei;
+  const requiredTokenForExecutionWei = isDedicatedContractMode
+    ? activeTotalDebitWei
+    : hasExplicitDemoTreasury
+    ? activeTotalDebitWei
+    : activePrincipalInWei;
+  const isBalanceSufficient = !walletAddress || selectedBalanceWei >= requiredTokenForExecutionWei;
   const isGasSufficient =
     !walletAddress ||
     (ethBalanceWei > 0n &&
       (gasEstimateState.status !== "READY" || ethBalanceWei >= gasEstimateState.gasCostWei));
 
-  // 5. Settlement Transaction Execution
+  // 4. Settlement Transaction Execution
   const handlePayment = async () => {
     setErrorMsg("");
     if (!walletAddress) {
@@ -666,11 +728,11 @@ function PaymentContent() {
       setErrorMsg("Pindahkan jaringan wallet ke Ethereum Sepolia Testnet terlebih dahulu.");
       return;
     }
-    if (isV3Link && invoiceLoadState !== "LOCKED") {
-      setErrorMsg("Invoice V3 belum terverifikasi aktif di Sepolia.");
+    if (isDedicatedContractMode && invoiceLoadState !== "LOCKED") {
+      setErrorMsg("Invoice belum terverifikasi aktif di Sepolia.");
       return;
     }
-    if (!isV3Link && legacyIntegrity.isTampered) {
+    if (!isDedicatedContractMode && urlIntegrity.isTampered) {
       setErrorMsg("Pembayaran dibatalkan: parameter checksum URL tidak cocok.");
       return;
     }
@@ -678,7 +740,7 @@ function PaymentContent() {
       setErrorMsg("Invoice sudah tidak dapat dibayar (kedaluwarsa, dibatalkan, atau lunas).");
       return;
     }
-    if (activeTotalDebitWei <= 0n) {
+    if (activePrincipalInWei <= 0n) {
       setErrorMsg("Quote pembayaran tidak tersedia untuk token pilihan.");
       return;
     }
@@ -686,16 +748,16 @@ function PaymentContent() {
     try {
       const provider = new ethers.BrowserProvider(window.ethereum);
       const signer = await provider.getSigner();
-      const targetSpender = isV3Link
+      const targetSpender = isDedicatedContractMode
         ? paramContractAddr
         : CONTRACT_ADDRESSES.CoinSwapPayment;
       const tokenContract = new ethers.Contract(tokenInAddr, ERC20_ABI, signer);
 
       const currentAllowance = await tokenContract.allowance(walletAddress, targetSpender);
-      if (BigInt(currentAllowance) < activeTotalDebitWei) {
+      if (BigInt(currentAllowance) < requiredSpenderAllowanceWei) {
         setStatus("APPROVING");
         toast.info("Langkah 1/2: Persetujuan Token", "Konfirmasi Approve di MetaMask...");
-        const appTx = await tokenContract.approve(targetSpender, activeTotalDebitWei);
+        const appTx = await tokenContract.approve(targetSpender, requiredSpenderAllowanceWei);
         setApprovalTxHash(appTx.hash);
         await appTx.wait();
         setIsApprovalRequired(true);
@@ -707,17 +769,17 @@ function PaymentContent() {
 
       setStatus("SWAPPING");
       let tx;
-      if (isV3Link) {
-        const v3Gateway = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, signer);
-        tx = await v3Gateway.payRegisteredInvoice(orderId, tokenInAddr);
+      if (isDedicatedContractMode) {
+        const gw = new ethers.Contract(paramContractAddr, V3_GATEWAY_ABI, signer);
+        tx = await gw.payRegisteredInvoice(orderId, tokenInAddr);
       } else {
-        const v2Gateway = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, signer);
-        tx = await v2Gateway.payOrSwap(
-          orderId,
+        const poolGw = new ethers.Contract(CONTRACT_ADDRESSES.CoinSwapPayment, SWAP_ABI, signer);
+        tx = await poolGw.payOrSwap(
+          poolOrderId,
           tokenInAddr,
           effectiveTokenOutAddr,
           effectiveReceiver,
-          activeTotalDebitWei,
+          activePrincipalInWei,
           effectiveAmountOutWei,
           effectiveDeadline
         );
@@ -729,19 +791,33 @@ function PaymentContent() {
         throw new Error("Transaksi gagal dieksekusi di blockchain.");
       }
 
-      // Compute exact actual blockchain gas cost from receipt
-      const gasPricePaid = receipt.gasPrice ?? receipt.effectiveGasPrice ?? 0n;
-      const actualGasWei = computeGasCostWei(receipt.gasUsed, gasPricePaid);
-      const actualGasEthStr =
-        actualGasWei > 0n ? formatEthGasWei(actualGasWei, 6) : "Tercatat di Etherscan";
+      // If non-atomic Sepolia pool gateway AND explicit DemoTreasury address configured, send fixed fee
+      let totalGasWeiPaid = computeGasCostWei(
+        receipt.gasUsed,
+        receipt.gasPrice ?? receipt.effectiveGasPrice ?? 0n
+      );
+      if (!isDedicatedContractMode && hasExplicitDemoTreasury && activePlatformFeeWei > 0n) {
+        toast.info("Langkah Tambahan: Biaya Platform", "Mengirim biaya tetap ke Demo Treasury...");
+        const feeTx = await tokenContract.transfer(
+          CONTRACT_ADDRESSES.DemoTreasury,
+          activePlatformFeeWei
+        );
+        const feeReceipt = await feeTx.wait();
+        totalGasWeiPaid += computeGasCostWei(
+          feeReceipt.gasUsed,
+          feeReceipt.gasPrice ?? feeReceipt.effectiveGasPrice ?? 0n
+        );
+      }
 
-      // Parse authoritative settlement log event when V3
+      const actualGasEthStr =
+        totalGasWeiPaid > 0n ? formatEthGasWei(totalGasWeiPaid, 6) : "Tercatat di Etherscan";
+
       let confirmedPrincipalWei = activePrincipalInWei;
       let confirmedFeeWei = activePlatformFeeWei;
       let confirmedTotalDebitWei = activeTotalDebitWei;
       let confirmedOutWei = effectiveAmountOutWei;
 
-      if (isV3Link) {
+      if (isDedicatedContractMode) {
         const iface = new ethers.Interface(V3_GATEWAY_ABI);
         for (const log of receipt.logs) {
           try {
@@ -754,20 +830,20 @@ function PaymentContent() {
               break;
             }
           } catch {
-            // Skip ERC-20 Transfer logs
+            // Skip unrelated logs
           }
         }
+      } else if (!hasExplicitDemoTreasury) {
+        confirmedTotalDebitWei = confirmedPrincipalWei;
       }
 
       const settledPayload = {
-        version: isV3Link ? 3 : 2,
-        protocolVersion: isV3Link ? "V3" : "V2",
         txHash: receipt.hash,
         orderId,
         blockNumber: receipt.blockNumber,
         sender: walletAddress,
         receiver: effectiveReceiver,
-        treasury: isV3Link ? treasuryAddress : "",
+        treasury: isDedicatedContractMode || hasExplicitDemoTreasury ? treasuryAddress : "",
         contractAddress: targetSpender,
         pair: isSameToken
           ? tokenInInfo.symbol
@@ -775,12 +851,7 @@ function PaymentContent() {
         tokenInSymbol: tokenInInfo.symbol,
         tokenOutSymbol: tokenOutInfo.symbol,
         principalIn: formatWeiAmount(confirmedPrincipalWei, { maxFractionDigits: 6 }),
-        platformFee: isV3Link
-          ? formatWeiAmount(confirmedFeeWei, { maxFractionDigits: 6 })
-          : "",
-        feePolicyVersion: isV3Link
-          ? authoritativeInvoice?.feePolicyVersion || FEE_POLICY_VERSION
-          : "",
+        platformFee: formatWeiAmount(confirmedFeeWei, { maxFractionDigits: 6 }),
         amountIn: formatWeiAmount(confirmedTotalDebitWei, { maxFractionDigits: 6 }),
         amountOut: formatWeiAmount(confirmedOutWei, { maxFractionDigits: 6 }),
         gasCostEth: actualGasEthStr,
@@ -828,7 +899,12 @@ function PaymentContent() {
 
   const formattedPrincipalIn = formatWeiAmount(activePrincipalInWei, { maxFractionDigits: 6 });
   const formattedFeeIn = formatWeiAmount(activePlatformFeeWei, { maxFractionDigits: 6 });
-  const formattedTotalDebit = formatWeiAmount(activeTotalDebitWei, { maxFractionDigits: 6 });
+  const formattedTotalDebit = formatWeiAmount(
+    isDedicatedContractMode || hasExplicitDemoTreasury
+      ? activeTotalDebitWei
+      : activePrincipalInWei,
+    { maxFractionDigits: 6 }
+  );
   const formattedRate = formatScaledRate(activeRateScaled, 4);
 
   const canAttemptPayment =
@@ -836,9 +912,9 @@ function PaymentContent() {
     !isCancelled &&
     !isAlreadySettledOnChain &&
     !isWrongNetwork &&
-    (!isV3Link || (invoiceLoadState === "LOCKED" && Boolean(activeV3Quote?.available))) &&
-    (isV3Link || !legacyIntegrity.isTampered) &&
-    activeTotalDebitWei > 0n &&
+    (!isDedicatedContractMode || (invoiceLoadState === "LOCKED" && Boolean(lockedQuote?.available))) &&
+    (isDedicatedContractMode || !urlIntegrity.isTampered) &&
+    activePrincipalInWei > 0n &&
     isBalanceSufficient &&
     isGasSufficient &&
     status !== "APPROVING" &&
@@ -886,7 +962,7 @@ function PaymentContent() {
           </div>
         </header>
 
-        {/* Network / Mode Banners */}
+        {/* Network / Validation Banners */}
         {isWrongNetwork && (
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
             <span className="font-bold">
@@ -902,44 +978,38 @@ function PaymentContent() {
           </div>
         )}
 
-        {!isV3Link && (
-          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1">
-            <p className="font-extrabold">Invoice Versi Lama (Legacy V2 — Quote Tidak Terkunci)</p>
-            <p className="text-[11px] text-amber-800 leading-relaxed">
-              Tautan ini menggunakan kontrak V2 lama tanpa quote lock on-chain dan tanpa biaya platform tetap V3. Nilai swap mengikuti rasio pool kontrak Sepolia saat transaksi dikirim.
-            </p>
-          </div>
-        )}
+        {isDedicatedContractMode &&
+          (invoiceLoadState === "NOT_FOUND" ||
+            invoiceLoadState === "INVALID" ||
+            invoiceLoadState === "WRONG_CHAIN" ||
+            invoiceLoadState === "ERROR") && (
+            <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs space-y-1">
+              <p className="font-extrabold text-sm">Verifikasi Invoice Ditolak</p>
+              <p className="text-rose-800 leading-relaxed">{invoiceLoadError}</p>
+            </div>
+          )}
 
-        {isV3Link && (invoiceLoadState === "NOT_FOUND" || invoiceLoadState === "INVALID" || invoiceLoadState === "WRONG_CHAIN" || invoiceLoadState === "ERROR") && (
+        {!isDedicatedContractMode && urlIntegrity.isTampered && (
           <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs space-y-1">
-            <p className="font-extrabold text-sm">Verifikasi Invoice V3 Ditolak</p>
-            <p className="text-rose-800 leading-relaxed">{invoiceLoadError}</p>
-          </div>
-        )}
-
-        {!isV3Link && legacyIntegrity.isTampered && (
-          <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs space-y-1">
-            <p className="font-extrabold text-sm">Peringatan Integritas URL Legacy</p>
-            <p className="text-rose-800">{legacyIntegrity.message}</p>
+            <p className="font-extrabold text-sm">Peringatan Integritas URL Invoice</p>
+            <p className="text-rose-800">{urlIntegrity.message}</p>
           </div>
         )}
 
         {/* 2-Column Responsive Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
-          {/* Left Column: Invoice Summary (5 cols) */}
+          {/* Left Column: Invoice Summary */}
           <div className="lg:col-span-5 min-w-0 rounded-3xl p-4 sm:p-6 surface-card space-y-5 text-slate-800">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <h1 className="text-base font-extrabold text-[#0B192C]">Ringkasan Tagihan</h1>
               <span
-                className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${
-                  isAlreadySettledOnChain
-                    ? "bg-blue-50 text-blue-700 border-blue-200"
-                    : isExpired || isCancelled
+                className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${isAlreadySettledOnChain
+                  ? "bg-blue-50 text-blue-700 border-blue-200"
+                  : isExpired || isCancelled
                     ? "bg-rose-50 text-rose-700 border-rose-200"
-                    : isV3Link && invoiceLoadState === "LOCKED"
-                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                    : "bg-amber-50 text-amber-800 border-amber-200"
+                    : urlIntegrity.isTampered || invoiceLoadState === "NOT_FOUND"
+                    ? "bg-rose-50 text-rose-700 border-rose-200"
+                    : "bg-emerald-50 text-emerald-700 border-emerald-200"
                 }`}
               >
                 {isAlreadySettledOnChain
@@ -948,13 +1018,11 @@ function PaymentContent() {
                   ? "Dibatalkan"
                   : isExpired
                   ? "Kedaluwarsa"
-                  : isV3Link
-                  ? invoiceLoadState === "LOADING"
-                    ? "Memverifikasi V3..."
-                    : invoiceLoadState === "LOCKED"
-                    ? "Terkunci On-Chain V3"
-                    : "Tidak Valid"
-                  : "Legacy V2 (Un-locked)"}
+                  : invoiceLoadState === "LOADING"
+                  ? "Memverifikasi..."
+                  : urlIntegrity.isTampered
+                  ? "Checksum Tidak Valid"
+                  : "Quote Terkunci"}
               </span>
             </div>
 
@@ -965,11 +1033,7 @@ function PaymentContent() {
                 </span>
                 <div className="min-w-0">
                   <p className="text-xs font-extrabold text-[#0B192C] truncate">{effectiveMerchantName}</p>
-                  <p className="text-[11px] text-slate-500">
-                    {isV3Link
-                      ? "Nama tampilan terdaftar di metadata invoice V3"
-                      : "Label merchant dari parameter URL"}
-                  </p>
+                  <p className="text-[11px] text-slate-500">Nama tampilan merchant pada invoice</p>
                 </div>
               </div>
             )}
@@ -1008,19 +1072,18 @@ function PaymentContent() {
                     BATAS WAKTU
                   </span>
                   <span
-                    className={`font-bold text-xs ${
-                      isExpired ? "text-rose-700" : "text-emerald-700"
-                    }`}
+                    className={`font-bold text-xs ${isExpired ? "text-rose-700" : "text-emerald-700"
+                      }`}
                   >
                     {isAlreadySettledOnChain
                       ? "Settlement selesai"
                       : isExpired
-                      ? "Invoice kedaluwarsa"
-                      : "Aktif & dapat dibayar"}
+                        ? "Invoice kedaluwarsa"
+                        : "Aktif & dapat dibayar"}
                   </span>
                 </div>
                 <span className="font-mono font-extrabold text-xs text-[#0B192C] bg-slate-100 px-2.5 py-1 rounded-lg">
-                  {timeRemaining > 0 ? formatTimer(timeRemaining) : "00:00"}
+                  {timeRemaining > 0 ? formatTimer(timeRemaining) : "--:--"}
                 </span>
               </div>
 
@@ -1033,7 +1096,7 @@ function PaymentContent() {
                 </span>
               </div>
 
-              {isV3Link && treasuryAddress && (
+              {treasuryAddress && (
                 <div className="flex justify-between items-center gap-2 py-1 border-b border-slate-100">
                   <span className="text-slate-500 font-medium">Demo Treasury</span>
                   <span className="font-mono font-bold text-slate-800">
@@ -1072,16 +1135,15 @@ function PaymentContent() {
             </Link>
           </div>
 
-          {/* Right Column: Payment Token Selection & Cost Breakdown (7 cols) */}
+          {/* Right Column: Payment Token Selection & Cost Breakdown */}
           <div className="lg:col-span-7 min-w-0 space-y-5 text-slate-800">
-            {/* Token Selector */}
             <div className="rounded-3xl p-4 sm:p-6 bg-gradient-to-br from-[#0e86b8] via-[#1951FC] to-[#0b35c4] text-white shadow-xl shadow-blue-900/15 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-extrabold tracking-wide">
                   Pilih Token Pembayaran (Sepolia Mock)
                 </h2>
                 <span className="text-[10px] bg-white/15 px-2.5 py-0.5 rounded-full font-semibold">
-                  {isV3Link ? "Quote Terkunci per Token" : "Estimasi Pool V2"}
+                  Quote Terkunci per Token
                 </span>
               </div>
 
@@ -1089,13 +1151,14 @@ function PaymentContent() {
                 {TOKENS.map((t) => {
                   const isSelected = tokenInAddr.toLowerCase() === t.address.toLowerCase();
                   const lockedTokQuote = lockedQuotesMap[t.address.toLowerCase()];
-                  const quotePreviewLabel = isV3Link
-                    ? lockedTokQuote?.available
-                      ? `${formatWeiAmount(lockedTokQuote.totalDebitWei, { maxFractionDigits: 4 })} ${t.symbol}`
-                      : "—"
-                    : t.isMockGasWarning
-                    ? `${t.contractSymbol} (ERC-20 Mock)`
-                    : `Kontrak ${t.contractSymbol}`;
+                  const quotePreviewLabel = lockedTokQuote?.available
+                    ? `${formatWeiAmount(
+                        isDedicatedContractMode || hasExplicitDemoTreasury
+                          ? lockedTokQuote.totalDebitWei
+                          : lockedTokQuote.principalInWei,
+                        { maxFractionDigits: 4 }
+                      )} ${t.symbol}`
+                    : t.displayAlias;
 
                   return (
                     <button
@@ -1105,11 +1168,10 @@ function PaymentContent() {
                         status === "APPROVING" || status === "SWAPPING" || status === "SUCCESS"
                       }
                       onClick={() => setTokenInAddr(t.address)}
-                      className={`btn-press p-3 rounded-2xl border transition text-left cursor-pointer flex items-center justify-between gap-2 ${
-                        isSelected
-                          ? "bg-white text-[#0B192C] border-white shadow-md"
-                          : "bg-white/15 hover:bg-white/25 text-white border-white/30"
-                      }`}
+                      className={`btn-press p-3 rounded-2xl border transition text-left cursor-pointer flex items-center justify-between gap-2 ${isSelected
+                        ? "bg-white text-[#0B192C] border-white shadow-md"
+                        : "bg-white/15 hover:bg-white/25 text-white border-white/30"
+                        }`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <TokenIcon symbol={t.symbol} size="w-6 h-6" />
@@ -1118,9 +1180,8 @@ function PaymentContent() {
                             {t.displayAlias}
                           </span>
                           <span
-                            className={`text-[10px] font-mono block truncate ${
-                              isSelected ? "text-slate-600 font-bold" : "text-blue-100"
-                            }`}
+                            className={`text-[10px] font-mono block truncate ${isSelected ? "text-slate-600 font-bold" : "text-blue-100"
+                              }`}
                           >
                             {quotePreviewLabel}
                           </span>
@@ -1153,9 +1214,8 @@ function PaymentContent() {
               </div>
             </div>
 
-            {/* Rincian Biaya Pembayar (Principal + Platform Fee + Network Gas terpisah) */}
+            {/* Payment Cost Breakdown */}
             <div className="rounded-3xl p-4 sm:p-6 surface-card space-y-5">
-              {/* Dominant Total Debit Banner */}
               <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1175,11 +1235,11 @@ function PaymentContent() {
                     </div>
                   </div>
                   <span className="px-3 py-1 rounded-full bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-extrabold">
-                    {isV3Link ? "KURS & FEE TERKUNCI" : "LEGACY V2"}
+                    KURS TERKUNCI
                   </span>
                 </div>
 
-                {/* Explicit Cost Component Breakdown */}
+                {/* Principal + Fixed Fee + Rate Breakdown */}
                 <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2.5 text-xs">
                   <div className="flex flex-wrap justify-between items-center gap-2">
                     <span className="text-slate-600 font-medium">
@@ -1191,36 +1251,30 @@ function PaymentContent() {
                     </span>
                   </div>
 
-                  {isV3Link ? (
-                    <div className="flex flex-wrap justify-between items-center gap-2">
-                      <span className="text-slate-600 font-medium">
-                        Biaya Platform Tetap (Ke Demo Treasury · {authoritativeInvoice?.feePolicyVersion || FEE_POLICY_VERSION}):
-                      </span>
-                      <span className="font-mono font-bold text-slate-800">
-                        +{formattedFeeIn} {tokenInInfo.symbol}{" "}
-                        <span className="text-slate-500 font-sans">
-                          ({isSameToken ? "Transfer 0.05 mUSD-eq" : "Swap 0.10 mUSD-eq"})
-                        </span>
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap justify-between items-center gap-2 text-amber-800">
-                      <span>Biaya Platform Tetap:</span>
-                      <span className="font-bold">Tidak aktif pada kontrak V2 Legacy</span>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap justify-between items-center gap-2">
+                    <span className="text-slate-600 font-medium">
+                      Biaya Platform Tetap (
+                      {isSameToken
+                        ? `Transfer ${SAME_TOKEN_FEE_USD_STR} mUSD-eq`
+                        : `Swap ${CROSS_TOKEN_FEE_USD_STR} mUSD-eq`}
+                      ):
+                    </span>
+                    <span className="font-mono font-bold text-slate-800">
+                      {isDedicatedContractMode || hasExplicitDemoTreasury
+                        ? `+${formattedFeeIn} ${tokenInInfo.symbol}`
+                        : `${formattedFeeIn} ${tokenInInfo.symbol} (Simulasi Laporan)`}
+                    </span>
+                  </div>
 
                   <div className="flex flex-wrap justify-between items-center gap-2 border-t border-slate-100 pt-2">
-                    <span className="text-slate-500 font-medium">
-                      {isV3Link ? "Kurs Terkunci Smart Contract:" : "Kurs Pool V2 Saat Ini:"}
-                    </span>
+                    <span className="text-slate-500 font-medium">Kurs Kontrak Terkunci:</span>
                     <span className="font-mono font-bold text-blue-700">
                       1 {tokenInInfo.symbol} = {formattedRate} {tokenOutInfo.symbol}
                     </span>
                   </div>
                 </div>
 
-                {/* Separated Native Sepolia ETH Gas Fee Block */}
+                {/* Separated Sepolia ETH Validator Gas */}
                 <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-1.5 text-xs">
                   <div className="flex flex-wrap justify-between items-center gap-2">
                     <span className="font-bold text-slate-700">
@@ -1231,7 +1285,7 @@ function PaymentContent() {
                         ? `~${formatEthGasWei(gasEstimateState.gasCostWei, 6)} ETH (${gasEstimateState.gasUnits} gas)`
                         : gasEstimateState.status === "ESTIMATING"
                         ? "Menghitung RPC..."
-                        : "Belum dihitung"}
+                        : "Dihitung saat eksekusi"}
                     </span>
                   </div>
                   {gasEstimateState.note && (
@@ -1240,9 +1294,8 @@ function PaymentContent() {
                   <div className="flex justify-between items-center pt-1 text-[11px] font-mono">
                     <span className="text-slate-500 font-sans">Saldo Gas Sepolia ETH Anda:</span>
                     <span
-                      className={`font-bold ${
-                        isGasSufficient ? "text-emerald-700" : "text-rose-700"
-                      }`}
+                      className={`font-bold ${isGasSufficient ? "text-emerald-700" : "text-rose-700"
+                        }`}
                     >
                       {walletAddress ? `${formatEthGasWei(ethBalanceWei, 4)} ETH` : "—"}
                     </span>
@@ -1289,13 +1342,12 @@ function PaymentContent() {
               {walletAddress && (
                 <PaymentTimeline
                   status={status}
-                  invoiceMode={isV3Link ? "V3_LOCKED" : "LEGACY_V2"}
                   isApprovalRequired={isApprovalRequired}
                   isApproved={isApproved}
                   isTampered={
-                    isV3Link
+                    isDedicatedContractMode
                       ? invoiceLoadState !== "LOCKED" && invoiceLoadState !== "LOADING"
-                      : legacyIntegrity.isTampered
+                      : urlIntegrity.isTampered
                   }
                   isExpired={isExpired}
                   txHash={txHash}
@@ -1303,7 +1355,6 @@ function PaymentContent() {
                 />
               )}
 
-              {/* Primary CTA / Success State */}
               {!walletAddress ? (
                 <button
                   type="button"
@@ -1327,19 +1378,17 @@ function PaymentContent() {
 
                   <div className="bg-white p-3.5 rounded-xl border border-slate-200 text-left text-xs space-y-1.5 font-mono text-slate-700">
                     <div className="flex justify-between gap-2">
-                      <span className="text-slate-500">Total Debit:</span>
+                      <span className="text-slate-500">Total Dibayar:</span>
                       <span className="font-bold text-slate-900">
                         {confirmedReceipt.amountIn} {confirmedReceipt.tokenInSymbol}
                       </span>
                     </div>
-                    {confirmedReceipt.platformFee && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-500">Biaya Platform:</span>
-                        <span className="font-bold text-slate-800">
-                          {confirmedReceipt.platformFee} {confirmedReceipt.tokenInSymbol}
-                        </span>
-                      </div>
-                    )}
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-500">Kebijakan Fee Tetap:</span>
+                      <span className="font-bold text-slate-800">
+                        {confirmedReceipt.platformFee} {confirmedReceipt.tokenInSymbol}
+                      </span>
+                    </div>
                     <div className="flex justify-between gap-2">
                       <span className="text-slate-500">Diterima Merchant:</span>
                       <span className="font-bold text-emerald-700">

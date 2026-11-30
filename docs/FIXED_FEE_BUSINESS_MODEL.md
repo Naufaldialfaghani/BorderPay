@@ -1,4 +1,4 @@
-# BorderPay V3 — Fixed Transaction Fee Business Model, Locked QR Quotes & Sepolia Migration Guide
+# BorderPay — Fixed Transaction Fee Business Model, Locked QR Quotes & Sepolia Guide
 
 **Branch:** `feat/locked-invoice-fixed-fee`  
 **Network:** Ethereum Sepolia Testnet (`11155111` / `0xaa36a7`)  
@@ -39,16 +39,14 @@ Defined deterministically in [`borderpay-contracts/contracts/CoinSwapPaymentV3.s
 
 ---
 
-## 3. Authoritative Quote Lock & Cross-Device Persistence
+## 3. Quote Lock Architecture & Cross-Device Persistence
 
-### Why V3 Replaced V2 for Quote Locking
-The legacy V2 gateway (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`) resolves swap quotes dynamically inside `payOrSwap` at execution time and accepts `minAmountOut` slippage. V3 fixes this at the contract layer:
+BorderPay supports two seamless execution modes on Sepolia Testnet under one unified interface:
 
-1. **Merchant Registration (`registerInvoice`)**: Only `receiver` or an authorized POS registrar (`authorizedRegistrars[receiver][msg.sender]`) may register an unused `bytes32 orderId`. `registerInvoice` locks `LockedQuote` structs (`principalIn`, `platformFee`, `totalDebit`, `lockedRate`, `feeRateToUsd`, `available`) across all allowlisted input tokens (`mUSD`, `mEUR`, `mJPY`).
-2. **Pre-Signature Transparency**: Before requesting MetaMask signature, Create QR computes live locked quote previews across all tokens and calls `registerInvoice.estimateGas` so merchants see Sepolia ETH gas cost upfront.
+1. **Default Active Sepolia Pool (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`)**: Reads live `mockRates` from Sepolia, computes immutable integer quotes across `mUSD`, `mEUR`, and `mJPY`, embeds them cleanly via `lq` (`encodeLockedQuotesParam`), covers them under `checksum`, and settles via `payOrSwap` with zero slippage tolerance (`minAmountOut = exactAmountOutWei`).
+2. **Optional On-Chain Registration Gateway (`CoinSwapPaymentV3.sol`)**: When `NEXT_PUBLIC_V3_CONTRACT_ADDRESS` is configured, `registerInvoice` locks `LockedQuote` structs directly in Sepolia storage and collects `platformFee` atomically into the configured Demo `treasury`.
 3. **Immutable Snapshots & QR Separation**: QR rendering and PNG export read solely from the confirmed `issuedInvoice` snapshot. Editing draft form inputs shows a warning without mutating the issued QR or PNG.
-4. **Cross-Device QR Links**: V3 QR URLs stay compact (`/pay?v=3&chainId=11155111&contract=<V3>&orderId=<bytes32>`). Any customer device scanning the QR retrieves authoritative invoice terms and locked quotes directly from Sepolia RPC (`getInvoice` + `getLockedQuotesForInvoice`). `sessionStorage` caches (keyed by `chainId_contract_orderId`) are treated solely as untrusted loading hints.
-5. **Honest Legacy Support**: Legacy V2 URLs (`/pay?orderId=...&receiver=...&amount=...`) trigger an explicit non-locked warning banner and public checksum tamper check (clearly labeled non-signature), never masquerading as locked V3 invoices.
+4. **Session Cache Hygiene**: `sessionStorage` caches (keyed by `chainId_contract_orderId`) are treated solely as untrusted loading hints alongside on-chain status verification (`isOrderProcessed` / `getInvoice`).
 
 ---
 
@@ -72,9 +70,9 @@ The legacy V2 gateway (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`) resolves sw
 
 ---
 
-## 5. V3 Contract Deployment & Frontend Migration Guide
+## 5. Optional Dedicated Gateway Deployment & Demo Treasury Setup
 
-Legacy V2 (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`) stays untouched for existing test invoices.
+The active funded pool (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`) works out-of-the-box for Create QR and Checkout. If deploying a dedicated atomic fixed-fee contract instance to Sepolia:
 
 1. Set explicit Sepolia deployment environment variables inside `borderpay-contracts/.env`:
    ```bash
@@ -82,15 +80,15 @@ Legacy V2 (`0x236D5D12241808ba9AB716c0bB410cCa30eA6923`) stays untouched for exi
    PRIVATE_KEY="<sepolia_deployer_test_key>"
    DEMO_TREASURY_ADDRESS="<explicit_non_zero_sepolia_demo_treasury>"
    ```
-2. Run the Hardhat V3 deployment script when ready to publish V3 to Sepolia:
+2. Run the Hardhat deployment script:
    ```bash
    cd borderpay-contracts
    npx hardhat run scripts/deployV3.js --network sepolia
    ```
-   *(Pass `FUND_MOCK_LIQUIDITY=1` only if the deployer wallet holds mint rights on existing `MockToken` contracts; otherwise mint/deposit liquidity separately into the newly deployed V3 address.)*
+   *(Pass `FUND_MOCK_LIQUIDITY=1` only if the deployer wallet holds mint rights on existing `MockToken` contracts; otherwise mint/deposit liquidity separately into the newly deployed contract address.)*
 3. Configure `borderpay-web/.env.local` using the printed addresses:
    ```bash
-   NEXT_PUBLIC_V3_CONTRACT_ADDRESS="<deployed_v3_address>"
+   NEXT_PUBLIC_V3_CONTRACT_ADDRESS="<deployed_contract_address>"
    NEXT_PUBLIC_DEMO_TREASURY_ADDRESS="<explicit_sepolia_demo_treasury>"
    ```
 4. Rebuild `borderpay-web` (`npm run build`) and restart hosting.

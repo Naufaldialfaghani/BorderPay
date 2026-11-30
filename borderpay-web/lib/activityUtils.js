@@ -3,8 +3,8 @@ import { findTokenByAddress } from "../constants/contracts.js";
 import { formatWeiAmount } from "./feePolicy.js";
 
 /**
- * Pure utility functions for wallet activity aggregation, compact V3 + legacy
- * QR link parsing, invoice reconciliation, and per-token simulated fee ledgers.
+ * Pure utility functions for wallet activity aggregation, BorderPay QR URL parsing,
+ * invoice reconciliation, and per-token simulated fee ledgers.
  */
 
 const DAY_MS = 86_400_000;
@@ -90,8 +90,7 @@ export function summarizeInvoices(
 }
 
 /**
- * Aggregates simulated platform fees STRICTLY per mock token (never summing
- * distinct token currencies like mUSD + mEUR + mJPY together).
+ * Aggregates simulated platform fees per mock token (never combining different currencies).
  */
 export function aggregatePlatformFeesByToken(history = []) {
   const totalsWei = {
@@ -104,33 +103,36 @@ export function aggregatePlatformFeesByToken(history = []) {
     mEUR: 0,
     mJPY: 0,
   };
-  let v3SettledCount = 0;
-  let legacyV2Count = 0;
+  let feeCollectedTxCount = 0;
+  let directSettlementCount = 0;
 
   for (const tx of history) {
-    if (tx?.version === 3 || tx?.protocolVersion === "V3") {
-      v3SettledCount += 1;
+    let feeWei = 0n;
+    try {
+      feeWei = BigInt(tx?.platformFeeWei || "0");
+    } catch {
+      feeWei = 0n;
+    }
+
+    if (feeWei > 0n) {
+      feeCollectedTxCount += 1;
       const sym =
         findTokenByAddress(tx.tokenInAddress)?.symbol ||
         tx.tokenInSymbol ||
         "mUSD";
-      try {
-        const feeWei = BigInt(tx.platformFeeWei || "0");
-        if (feeWei > 0n) {
-          totalsWei[sym] = (totalsWei[sym] || 0n) + feeWei;
-          counts[sym] = (counts[sym] || 0) + 1;
-        }
-      } catch {
-        // Ignore unparseable fee
-      }
+      totalsWei[sym] = (totalsWei[sym] || 0n) + feeWei;
+      counts[sym] = (counts[sym] || 0) + 1;
     } else {
-      legacyV2Count += 1;
+      directSettlementCount += 1;
     }
   }
 
   return {
-    v3SettledCount,
-    legacyV2Count,
+    feeCollectedTxCount,
+    directSettlementCount,
+    // Keep alias fields for internal callers
+    v3SettledCount: feeCollectedTxCount,
+    legacyV2Count: directSettlementCount,
     byToken: {
       mUSD: {
         wei: totalsWei.mUSD.toString(),
@@ -314,7 +316,7 @@ export function buildLiveNotifications({
         ? `Invoice ${formatShortAddress(inv.orderId, 8, 4)} telah terbayar`
         : isExpired
         ? `Invoice ${inv.amount} ${sym} kedaluwarsa`
-        : `Invoice ${inv.amount} ${sym} ${inv.version === 3 ? "terkunci on-chain" : "aktif"}`,
+        : `Invoice ${inv.amount} ${sym} terkunci`,
       desc: inv.memo || `Penerima ${formatShortAddress(inv.receiver)}`,
       time: formatRelativeTimeId(inv.createdAt, nowMs),
       unread: !isPaid && !isExpired,
@@ -345,9 +347,7 @@ export function buildLiveNotifications({
 }
 
 /**
- * Builds a compact QR-friendly payment URL for locked V3 on-chain invoices.
- * Keeps the QR payload minimal (routing + orderId) so Sepolia acts as source of truth
- * across devices without oversized QR codes.
+ * Builds compact on-chain routing links when a dedicated quote-lock gateway is deployed.
  */
 export function buildBorderPayV3PaymentLink({
   origin = "",
@@ -370,8 +370,44 @@ export function buildBorderPayV3PaymentLink({
 }
 
 /**
- * Parses and validates both V3 compact routing QR URLs (`/pay?v=3&chainId=...&contract=...&orderId=...`)
- * and legacy V2 invoice URLs (`/pay?orderId=...&receiver=...&amount=...`).
+ * Builds self-contained locked QR URLs with checksum-verified quote lock metadata
+ * for cross-device checkout directly against Sepolia Testnet.
+ */
+export function buildLockedSnapshotPaymentLink({
+  origin = "",
+  orderId,
+  chainId = 11155111,
+  contractAddress,
+  receiver,
+  tokenOut,
+  amount,
+  deadline,
+  lq = "",
+  memo = "",
+  merchantName = "",
+  checksum = "",
+}) {
+  const params = new URLSearchParams({
+    orderId: String(orderId || ""),
+    chainId: String(chainId),
+    contract: String(contractAddress || ""),
+    receiver: String(receiver || ""),
+    tokenOut: String(tokenOut || ""),
+    amount: String(amount || "0"),
+    deadline: String(deadline || "0"),
+  });
+  if (lq) params.set("lq", lq);
+  if (memo) params.set("memo", String(memo).slice(0, 64));
+  if (merchantName) params.set("merchant", String(merchantName).slice(0, 36));
+  if (checksum) params.set("checksum", checksum);
+
+  const cleanOrigin = origin ? String(origin).replace(/\/$/, "") : "";
+  return `${cleanOrigin}/pay?${params.toString()}`;
+}
+
+/**
+ * Validates and parses BorderPay QR checkout URLs (both compact on-chain registered links
+ * and locked-quote snapshot URLs).
  */
 export function parseBorderPayPaymentLink(rawText, baseOrigin = "https://borderpay.local") {
   const trimmed = typeof rawText === "string" ? rawText.trim() : "";
@@ -381,7 +417,7 @@ export function parseBorderPayPaymentLink(rawText, baseOrigin = "https://borderp
 
   if (trimmed === "https://borderpay.finance/preview" || trimmed === "/preview") {
     throw new Error(
-      "QR belum terdaftar. Lengkapi dan daftarkan invoice di halaman Create QR terlebih dahulu."
+      "QR belum diterbitkan. Klik 'Buat & Kunci Invoice QR' di halaman Create QR terlebih dahulu."
     );
   }
 
@@ -406,13 +442,13 @@ export function parseBorderPayPaymentLink(rawText, baseOrigin = "https://borderp
     const contractAddr = params.get("contract") || "";
     const chainId = params.get("chainId") || "";
     if (!orderId || !ethers.isHexString(orderId, 32)) {
-      throw new Error("Order ID invoice V3 tidak valid (harus 32-byte bytes32 hex).");
+      throw new Error("Order ID invoice pada QR tidak valid (harus 32-byte bytes32 hex).");
     }
     if (!ethers.isAddress(contractAddr)) {
-      throw new Error("Alamat gateway V3 pada QR invoice tidak valid.");
+      throw new Error("Alamat gateway pada QR invoice tidak valid.");
     }
     if (!chainId || Number.isNaN(Number(chainId))) {
-      throw new Error("Chain ID jaringan Sepolia tidak valid pada QR invoice V3.");
+      throw new Error("Chain ID jaringan Sepolia tidak valid pada QR invoice.");
     }
     return `/pay?${params.toString()}`;
   }

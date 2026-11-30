@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { TOKENS, findTokenBySymbol } from "../constants/contracts";
 import {
   formatShortAddress,
@@ -66,7 +66,11 @@ export default function OverviewView({
   const [swapOutSymbol, setSwapOutSymbol] = useState("mEUR");
   const [swapRotated, setSwapRotated] = useState(false);
   const [selectedHeroToken, setSelectedHeroToken] = useState("mUSD");
-  const [nowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [nowSec, setNowSec] = useState(0);
+
+  useEffect(() => {
+    Promise.resolve().then(() => setNowSec(Math.floor(Date.now() / 1000)));
+  }, []);
 
   const activeAddress = effectiveAddress || walletAddress || currentUser?.address || "";
   const hasMetaMask = Boolean(walletAddress);
@@ -111,9 +115,9 @@ export default function OverviewView({
     : [];
   const prioritizedHistory = activeAddress
     ? [
-        ...walletHistory,
-        ...history.filter((tx) => !isTxForAddress(tx, activeAddress)),
-      ]
+      ...walletHistory,
+      ...history.filter((tx) => !isTxForAddress(tx, activeAddress)),
+    ]
     : history;
 
   const invoiceStats = summarizeInvoices(localInvoices, history, nowSec);
@@ -134,7 +138,7 @@ export default function OverviewView({
       key: `tx-${tx.id || tx.txHash}`,
       kind: "tx",
       tx,
-      badge: mine ? `WALLET • ${tx.pair}` : `${tx.protocolVersion || "V2"} • ${tx.pair}`,
+      badge: mine ? `WALLET • ${tx.pair}` : `CONFIRMED • ${tx.pair}`,
       primaryText: formatShortAddress(tx.txHash),
       subText: `${tx.amountIn} ${tx.tokenInSymbol} → ${tx.amountOut} ${tx.tokenOutSymbol}`,
       tone: mine ? "emerald" : "sky",
@@ -160,9 +164,7 @@ export default function OverviewView({
           ? `TERBAYAR • ${sym}`
           : expired
           ? `KEDALUWARSA • ${sym}`
-          : inv.version === 3
-          ? `TERKUNCI V3 • ${sym}`
-          : `INVOICE LOKAL • ${sym}`,
+          : `QUOTE TERKUNCI • ${sym}`,
         primaryText: `${inv.exactAmountOut || inv.amount} ${sym}`,
         subText: inv.memo || formatRelativeTimeId(inv.createdAt),
         tone: paid ? "emerald" : expired ? "amber" : "sky",
@@ -229,8 +231,8 @@ export default function OverviewView({
             {isLoadingHistory
               ? "MENYINKRONKAN SEPOLIA..."
               : historyError
-              ? "RPC OFFLINE • LOKAL AKTIF"
-              : "SEPOLIA TESTNET • LIVE SYNC"}
+                ? "RPC OFFLINE • LOKAL AKTIF"
+                : "SEPOLIA TESTNET • LIVE SYNC"}
           </span>
         </button>
       </div>
@@ -245,26 +247,24 @@ export default function OverviewView({
                 {hasMetaMask
                   ? "WALLET METAMASK TERHUBUNG"
                   : isProfileOnly
-                  ? "WALLET PROFIL TERDAFTAR"
-                  : "WALLET BELUM TERHUBUNG"}
+                    ? "WALLET PROFIL TERDAFTAR"
+                    : "WALLET BELUM TERHUBUNG"}
               </span>
               <span
-                className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border backdrop-blur-md flex items-center gap-1 shrink-0 ${
-                  hasMetaMask
-                    ? "bg-emerald-400/20 text-emerald-200 border-emerald-300/40"
-                    : isProfileOnly
+                className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border backdrop-blur-md flex items-center gap-1 shrink-0 ${hasMetaMask
+                  ? "bg-emerald-400/20 text-emerald-200 border-emerald-300/40"
+                  : isProfileOnly
                     ? "bg-sky-400/20 text-sky-100 border-sky-300/40"
                     : "bg-white/10 text-white/75 border-white/25"
-                }`}
+                  }`}
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    hasMetaMask
-                      ? "bg-emerald-400 animate-pulse"
-                      : isProfileOnly
+                  className={`w-1.5 h-1.5 rounded-full ${hasMetaMask
+                    ? "bg-emerald-400 animate-pulse"
+                    : isProfileOnly
                       ? "bg-sky-300"
                       : "bg-white/50"
-                  }`}
+                    }`}
                 />
                 <span>{hasMetaMask ? "ACTIVE" : isProfileOnly ? "SEPOLIA RPC" : "OFFLINE"}</span>
               </span>
@@ -355,11 +355,10 @@ export default function OverviewView({
                     type="button"
                     onClick={() => setSelectedHeroToken(node.symbol)}
                     aria-pressed={isSelected}
-                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold transition cursor-pointer ${
-                      isSelected
-                        ? "bg-white text-[#0B192C] shadow-xs"
-                        : "text-white/80 hover:text-white"
-                    }`}
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold transition cursor-pointer ${isSelected
+                      ? "bg-white text-[#0B192C] shadow-xs"
+                      : "text-white/80 hover:text-white"
+                      }`}
                   >
                     {node.symbol}
                   </button>
@@ -524,21 +523,19 @@ export default function OverviewView({
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div
-                        className={`w-6 h-6 rounded-full border shrink-0 flex items-center justify-center text-xs font-extrabold ${
-                          item.tone === "emerald"
-                            ? "bg-emerald-400/25 text-emerald-200 border-emerald-300/35"
-                            : item.tone === "amber"
+                        className={`w-6 h-6 rounded-full border shrink-0 flex items-center justify-center text-xs font-extrabold ${item.tone === "emerald"
+                          ? "bg-emerald-400/25 text-emerald-200 border-emerald-300/35"
+                          : item.tone === "amber"
                             ? "bg-amber-400/25 text-amber-200 border-amber-300/35"
                             : "bg-sky-400/25 text-sky-200 border-sky-300/35"
-                        }`}
+                          }`}
                       >
                         {item.kind === "tx" ? "✓" : "•"}
                       </div>
                       <div className="min-w-0">
                         <span
-                          className={`text-[10px] uppercase font-extrabold block leading-tight truncate ${
-                            item.tone === "amber" ? "text-amber-200" : "text-emerald-200"
-                          }`}
+                          className={`text-[10px] uppercase font-extrabold block leading-tight truncate ${item.tone === "amber" ? "text-amber-200" : "text-emerald-200"
+                            }`}
                         >
                           {item.badge}
                         </span>
@@ -642,7 +639,7 @@ export default function OverviewView({
               <div>
                 <h3 className="font-extrabold text-sm text-[#0B192C]">Aktivitas On-Chain</h3>
                 <span className="text-[10px] text-slate-400">
-                  Event Sepolia V3 (InvoiceSettled) & V2
+                  Event Settlement Sepolia Testnet
                 </span>
               </div>
 
@@ -656,9 +653,8 @@ export default function OverviewView({
                     key={f.id}
                     type="button"
                     onClick={() => setActiveChartFilter(f.id)}
-                    className={`px-2 py-1 sm:py-0.5 rounded-md transition cursor-pointer ${
-                      activeChartFilter === f.id ? "bg-white text-[#0B192C] shadow-2xs" : "text-slate-500"
-                    }`}
+                    className={`px-2 py-1 sm:py-0.5 rounded-md transition cursor-pointer ${activeChartFilter === f.id ? "bg-white text-[#0B192C] shadow-2xs" : "text-slate-500"
+                      }`}
                   >
                     {f.label}
                   </button>
@@ -908,7 +904,7 @@ export default function OverviewView({
                   {isLoadingHistory
                     ? "Memindai event settlement di Sepolia..."
                     : historyError ||
-                      "Belum ada transaksi Sepolia (V3/V2) dalam rentang blok terbaru."}
+                      "Belum ada transaksi Sepolia dalam rentang blok terbaru."}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   {onRefreshActivity && (
@@ -987,7 +983,7 @@ export default function OverviewView({
                         {isLoadingHistory
                           ? "Memindai event settlement di Sepolia..."
                           : historyError ||
-                            "Belum ada transaksi Sepolia (V3/V2) dalam rentang blok terbaru."}
+                            "Belum ada transaksi Sepolia dalam rentang blok terbaru."}
                       </p>
                       <div className="flex items-center justify-center gap-2 pt-1">
                         {onRefreshActivity && (
@@ -1066,10 +1062,10 @@ export default function OverviewView({
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
               <div>
                 <h3 className="font-extrabold text-sm text-[#0B192C]">
-                  Fee Simulasi Terkumpul (On-Chain V3)
+                  Fee Simulasi Terkumpul (On-Chain)
                 </h3>
                 <span className="text-[11px] text-slate-500">
-                  Berdasarkan event <code className="font-mono">InvoiceSettled</code> per token mock (tidak dijumlahkan lintas mata uang)
+                  Berdasarkan settlement fee per token mock (tidak dijumlahkan lintas mata uang)
                 </span>
               </div>
               <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-extrabold uppercase">
@@ -1080,18 +1076,18 @@ export default function OverviewView({
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <div className="p-3 rounded-2xl glass-sub-card">
                 <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                  Tx V3 Fee Terkumpul
+                  Tx Fee Kontrak
                 </span>
                 <span className="text-lg font-extrabold text-[#0B192C] font-mono">
-                  {feeStats.v3SettledCount}
+                  {feeStats.feeCollectedTxCount}
                 </span>
               </div>
               <div className="p-3 rounded-2xl glass-sub-card">
                 <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                  Tx Legacy V2 (0 Fee)
+                  Tx Pool Langsung
                 </span>
                 <span className="text-lg font-extrabold text-slate-600 font-mono">
-                  {feeStats.legacyV2Count}
+                  {feeStats.directSettlementCount}
                 </span>
               </div>
             </div>
@@ -1125,7 +1121,7 @@ export default function OverviewView({
           </div>
 
           <p className="text-[10px] text-slate-500 leading-relaxed">
-            Kebijakan Fixed Fee V1: Transfer {SAME_TOKEN_FEE_USD_STR} mUSD-eq · Swap{" "}
+            Kebijakan Fixed Fee: Transfer {SAME_TOKEN_FEE_USD_STR} mUSD-eq · Swap{" "}
             {CROSS_TOKEN_FEE_USD_STR} mUSD-eq per settlement berhasil ke Demo Treasury.
           </p>
         </div>
@@ -1189,9 +1185,8 @@ export default function OverviewView({
                   <div className="flex justify-between">
                     <span className="text-slate-600">Net Operasional/bln:</span>
                     <span
-                      className={`font-mono font-extrabold ${
-                        row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
-                      }`}
+                      className={`font-mono font-extrabold ${row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}
                     >
                       {row.netOperatingIdrMonthly >= 0 ? "+" : "-"}Rp{" "}
                       {Math.abs(Math.round(row.netOperatingIdrMonthly)).toLocaleString("id-ID")}
@@ -1231,9 +1226,8 @@ export default function OverviewView({
                         Rp {row.totalCostIdrMonthly.toLocaleString("id-ID")}
                       </td>
                       <td
-                        className={`py-2.5 px-3 text-right font-extrabold ${
-                          row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
-                        }`}
+                        className={`py-2.5 px-3 text-right font-extrabold ${row.netOperatingIdrMonthly >= 0 ? "text-emerald-700" : "text-rose-700"
+                          }`}
                       >
                         {row.netOperatingIdrMonthly >= 0 ? "+" : "-"}Rp{" "}
                         {Math.abs(Math.round(row.netOperatingIdrMonthly)).toLocaleString("id-ID")}

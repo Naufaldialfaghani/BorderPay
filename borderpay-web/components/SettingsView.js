@@ -383,27 +383,27 @@ export default function SettingsView({
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY V3 (LOCKED QUOTES)</span>
-                {CONTRACT_ADDRESSES.CoinSwapPaymentV3 && (
+            {CONTRACT_ADDRESSES.CoinSwapPaymentV3 && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY QUOTE TERKUNCI (ON-CHAIN)</span>
                   <button
                     type="button"
-                    onClick={() => copyText(CONTRACT_ADDRESSES.CoinSwapPaymentV3, "Gateway V3")}
+                    onClick={() => copyText(CONTRACT_ADDRESSES.CoinSwapPaymentV3, "Gateway Quote Terkunci")}
                     className="text-[11px] font-bold text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <span>Salin</span>
                   </button>
-                )}
+                </div>
+                <p className="font-mono text-[11px] text-slate-700 break-all">
+                  {CONTRACT_ADDRESSES.CoinSwapPaymentV3}
+                </p>
               </div>
-              <p className="font-mono text-[11px] text-slate-700 break-all">
-                {CONTRACT_ADDRESSES.CoinSwapPaymentV3 || "Belum diset (isi NEXT_PUBLIC_V3_CONTRACT_ADDRESS)"}
-              </p>
-            </div>
+            )}
 
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY V2 (LEGACY)</span>
+                <span className="text-[10px] font-bold text-slate-400 uppercase">GATEWAY SEPOLIA (AKTIF)</span>
                 <button
                   type="button"
                   onClick={() => copyText(CONTRACT_ADDRESSES.CoinSwapPayment, "Gateway Contract")}

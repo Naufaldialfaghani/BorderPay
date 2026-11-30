@@ -4,7 +4,6 @@ import { SEPOLIA_EXPLORER_URL } from "../constants/contracts";
 
 export default function PaymentTimeline({
   status,
-  invoiceMode = "V3_LOCKED",
   isApprovalRequired = false,
   isApproved = false,
   isTampered = false,
@@ -12,19 +11,15 @@ export default function PaymentTimeline({
   txHash = "",
   approvalTxHash = "",
 }) {
-  const isV3 = invoiceMode === "V3_LOCKED";
-
   const steps = [
     {
       id: "verify",
-      title: isV3 ? "1. Verifikasi Quote Terkunci (V3)" : "1. Verifikasi Link Invoice",
+      title: "1. Verifikasi Quote & Checksum Invoice",
       desc: isTampered
-        ? "Invoice tidak valid atau tidak terdaftar di kontrak"
+        ? "Parameter invoice tidak valid atau dimodifikasi"
         : isExpired
         ? "Invoice telah melewati batas waktu kedaluwarsa"
-        : isV3
-        ? "Nominal, biaya tetap, dan penerima terverifikasi dari Sepolia V3"
-        : "Invoice Legacy V2 (quote tidak terkunci on-chain)",
+        : "Nominal tagihan, biaya tetap, dan penerima terverifikasi",
       state: isTampered || isExpired ? "error" : "completed",
     },
     {
@@ -33,7 +28,7 @@ export default function PaymentTimeline({
       desc: !isApprovalRequired
         ? "Allowance sudah mencukupi untuk total debit"
         : isApproved
-        ? "Allowance disetujui untuk total debit terkunci"
+        ? "Allowance token disetujui di blok Sepolia"
         : status === "APPROVING"
         ? "Menunggu konfirmasi transaksi approve di Sepolia..."
         : "Persetujuan allowance ERC-20 diperlukan sebelum settlement",
@@ -42,10 +37,10 @@ export default function PaymentTimeline({
     },
     {
       id: "execution",
-      title: isV3 ? "3. Eksekusi Settlement & Biaya Tetap" : "3. Eksekusi Pembayaran / Swap",
+      title: "3. Eksekusi Settlement Sepolia",
       desc:
         status === "SUCCESS"
-          ? "Pembayaran dan fee platform terkonfirmasi di blok Sepolia"
+          ? "Pembayaran terkonfirmasi di blok Ethereum Sepolia"
           : status === "SWAPPING"
           ? "Memproses transfer atomik di smart contract Sepolia..."
           : "Menunggu konfirmasi transaksi pembayaran Anda",
@@ -72,7 +67,7 @@ export default function PaymentTimeline({
           </h3>
         </div>
         <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-          {isV3 ? "V3 Quote Lock" : "Legacy V2"}
+          Quote Terkunci
         </span>
       </div>
 

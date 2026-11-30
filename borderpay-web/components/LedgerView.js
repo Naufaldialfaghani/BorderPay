@@ -4,7 +4,7 @@ import {
   CONTRACT_ADDRESSES,
   SEPOLIA_EXPLORER_URL,
   TOKENS,
-  isV3GatewayConfigured,
+  getActiveGatewayAddress,
 } from "../constants/contracts";
 import { aggregatePlatformFeesByToken, isTxForAddress } from "../lib/activityUtils";
 import {
@@ -36,10 +36,8 @@ export default function LedgerView({
   const [currentPage, setCurrentPage] = useState(1);
 
   const feeSummary = aggregatePlatformFeesByToken(history);
-  const v3Address = isV3GatewayConfigured()
-    ? CONTRACT_ADDRESSES.CoinSwapPaymentV3
-    : CONTRACT_ADDRESSES.CoinSwapPayment;
-  const gatewayShort = `${v3Address.slice(0, 6)}...${v3Address.slice(-4)}`;
+  const activeGatewayAddr = getActiveGatewayAddress();
+  const gatewayShort = `${activeGatewayAddr.slice(0, 6)}...${activeGatewayAddr.slice(-4)}`;
 
   const copyText = (text, label) => {
     navigator.clipboard.writeText(text);
@@ -49,7 +47,8 @@ export default function LedgerView({
   };
 
   const copySummary = (tx) => {
-    const summary = `BorderPay (${tx.protocolVersion || "V2"})\nHash: ${tx.txHash}\nOrder: ${
+    const label = tx.protocolLabel || "Sepolia Pool";
+    const summary = `BorderPay (${label})\nHash: ${tx.txHash}\nOrder: ${
       tx.orderId || "-"
     }\nPair: ${tx.pair}\nDibayar: ${tx.amountIn} ${tx.tokenInSymbol}${
       tx.platformFeeFormatted ? ` (Fee ${tx.platformFeeFormatted} ${tx.tokenInSymbol})` : ""
@@ -92,11 +91,11 @@ export default function LedgerView({
       {/* Header */}
       <div>
         <h1 className="text-xl sm:text-2xl font-extrabold text-[#0B192C] tracking-tight">
-          On-Chain Ledger (V3 + V2)
+          On-Chain Ledger
         </h1>
         <p className="text-xs text-slate-600 mt-0.5">
-          Riwayat transaksi Sepolia (<code className="font-mono">InvoiceSettled</code> V3 dan{" "}
-          <code className="font-mono">PaymentProcessed</code> V2) beserta biaya platform per token mock.
+          Riwayat settlement Sepolia (<code className="font-mono">InvoiceSettled</code> dan{" "}
+          <code className="font-mono">PaymentProcessed</code>) beserta biaya platform per token mock.
         </p>
       </div>
 
@@ -108,15 +107,15 @@ export default function LedgerView({
           </span>
           <span className="text-xs text-slate-700 font-medium block">
             {historyError ||
-              `V3 Locked: ${feeSummary.v3SettledCount} tx • Legacy V2: ${feeSummary.legacyV2Count} tx`}
+              `Quote Terkunci: ${feeSummary.feeCollectedTxCount} tx • Pool Langsung: ${feeSummary.directSettlementCount} tx`}
           </span>
           <button
             type="button"
-            onClick={() => copyText(v3Address, "Gateway Contract")}
+            onClick={() => copyText(activeGatewayAddr, "Gateway Contract")}
             className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-blue-700 hover:underline cursor-pointer pt-0.5"
           >
             <span>
-              Gateway {isV3GatewayConfigured() ? "V3" : "V2"}: {gatewayShort}
+              Gateway Sepolia: {gatewayShort}
             </span>
             <IconCopy className="w-3.5 h-3.5" />
           </button>
@@ -258,7 +257,7 @@ export default function LedgerView({
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-xs font-bold text-blue-700">{shortHash}</span>
                       <span className="text-[10px] font-extrabold px-2 py-0.5 rounded bg-slate-200/70 text-slate-700">
-                        {item.protocolVersion || "V2"}
+                        {item.protocolLabel || "Sepolia Pool"}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-xs font-mono">
@@ -287,7 +286,7 @@ export default function LedgerView({
               <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider font-extrabold text-[10px] border-b border-slate-200">
                 <tr>
                   <th className="py-3 px-3">TX HASH</th>
-                  <th className="py-3 px-3">VERSI</th>
+                  <th className="py-3 px-3">MODE</th>
                   <th className="py-3 px-3">TOTAL DEBIT</th>
                   <th className="py-3 px-3">FEE PLATFORM</th>
                   <th className="py-3 px-3">NET OUTPUT</th>
@@ -339,12 +338,12 @@ export default function LedgerView({
                         <td className="py-3 px-3">
                           <span
                             className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
-                              item.protocolVersion === "V3"
+                              item.settlementKind === "LOCKED"
                                 ? "bg-blue-50 text-blue-800 border border-blue-200"
                                 : "bg-slate-100 text-slate-700 border border-slate-200"
                             }`}
                           >
-                            {item.protocolVersion || "V2"}
+                            {item.protocolLabel || "Sepolia Pool"}
                           </span>
                         </td>
                         <td className="py-3 px-3 font-mono font-bold text-slate-800">
@@ -422,7 +421,7 @@ export default function LedgerView({
                   </span>
                 </div>
                 <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
-                  {activeTx.protocolVersion || "V2"}
+                  {activeTx.protocolLabel || "Sepolia Pool"}
                 </span>
               </div>
 
@@ -472,7 +471,7 @@ export default function LedgerView({
                 )}
                 {activeTx.platformFeeFormatted && (
                   <div className="flex justify-between gap-2">
-                    <span className="text-slate-500 font-medium">Biaya Platform (V3)</span>
+                    <span className="text-slate-500 font-medium">Biaya Platform Tetap</span>
                     <span className="font-mono font-bold text-slate-800">
                       {activeTx.platformFeeFormatted} {activeTx.tokenInSymbol}
                     </span>

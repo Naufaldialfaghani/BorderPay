@@ -13,6 +13,8 @@ import {
   calculatePlatformFeeWei,
   computeLockedQuoteForToken,
   buildAllLockedQuotes,
+  encodeLockedQuotesParam,
+  decodeLockedQuotesParam,
   formatWeiAmount,
   computeGasCostWei,
   formatEthGasWei,
@@ -36,6 +38,7 @@ import {
   buildLiveNotifications,
   parseBorderPayPaymentLink,
   buildBorderPayV3PaymentLink,
+  buildLockedSnapshotPaymentLink,
   aggregatePlatformFeesByToken,
 } from "../lib/activityUtils.js";
 
@@ -154,27 +157,49 @@ describe("BorderPay Frontend Logic, Locked Invoice & Fixed Fee Suite", () => {
     });
   });
 
-  describe("3. Invoice Integrity, Metadata Binding & Session Cache Keys", () => {
-    it("Should generate and verify deterministic legacy URL checksums honestly", () => {
-      const checksum = computeInvoiceChecksum(sampleInvoice);
+  describe("3. Invoice Integrity, Locked Quote Encoding & Session Cache Keys", () => {
+    it("Should generate and verify deterministic URL checksums including locked quotes", () => {
+      const exactOut = ethers.parseUnits("25.5", 18);
+      const built = buildAllLockedQuotes({
+        tokens: TOKENS,
+        tokenOutAddress: CONTRACT_ADDRESSES.mUSD,
+        exactAmountOutWei: exactOut,
+        rateMap: DEFAULT_MOCK_CONTRACT_RATES,
+      });
+      const lq = encodeLockedQuotesParam(built.quotesByToken, CONTRACT_ADDRESSES.mUSD);
+      const decoded = decodeLockedQuotesParam(lq, CONTRACT_ADDRESSES.mUSD);
+      assert.equal(
+        decoded[CONTRACT_ADDRESSES.mEUR.toLowerCase()]?.totalDebitWei,
+        built.quotesByToken[CONTRACT_ADDRESSES.mEUR.toLowerCase()]?.totalDebitWei
+      );
+
+      const checksum = computeInvoiceChecksum({ ...sampleInvoice, lq });
       assert.equal(checksum.length, 16);
 
-      const valid = verifyInvoiceIntegrity({ ...sampleInvoice, checksum });
+      const valid = verifyInvoiceIntegrity({ ...sampleInvoice, lq, checksum });
       assert.equal(valid.status, "VERIFIED");
       assert.equal(valid.isPublicChecksumOnly, true);
       assert.doesNotMatch(valid.message, /tanda tangan digital merchant valid/i);
 
-      const tamperedAmt = verifyInvoiceIntegrity({ ...sampleInvoice, amount: "999", checksum });
+      const tamperedLq = verifyInvoiceIntegrity({
+        ...sampleInvoice,
+        lq: lq.replace(":50000000000000000:", ":1:"),
+        checksum,
+      });
+      assert.equal(tamperedLq.isTampered, true);
+
+      const tamperedAmt = verifyInvoiceIntegrity({ ...sampleInvoice, amount: "999", lq, checksum });
       assert.equal(tamperedAmt.isTampered, true);
 
       const tamperedRecv = verifyInvoiceIntegrity({
         ...sampleInvoice,
         receiver: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        lq,
         checksum,
       });
       assert.equal(tamperedRecv.isTampered, true);
 
-      const unverified = verifyInvoiceIntegrity({ ...sampleInvoice, checksum: "" });
+      const unverified = verifyInvoiceIntegrity({ ...sampleInvoice, lq, checksum: "" });
       assert.equal(unverified.status, "UNVERIFIED");
     });
 
@@ -235,14 +260,14 @@ describe("BorderPay Frontend Logic, Locked Invoice & Fixed Fee Suite", () => {
       assert.ok(parsedPath.startsWith("/pay?v=3"));
       assert.match(parsedPath, new RegExp(sampleInvoice.orderId));
 
-      // Reject tampered or incomplete V3 links
+      // Reject tampered or incomplete dedicated contract links
       assert.throws(
         () =>
           parseBorderPayPaymentLink(
             `https://borderpay.vercel.app/pay?v=3&chainId=11155111&contract=${v3Gateway}&orderId=short`,
             "http://localhost:3000"
           ),
-        /Order ID invoice V3 tidak valid/
+        /Order ID invoice pada QR tidak valid/
       );
       assert.throws(
         () =>
@@ -250,18 +275,28 @@ describe("BorderPay Frontend Logic, Locked Invoice & Fixed Fee Suite", () => {
             `https://borderpay.vercel.app/pay?v=3&chainId=11155111&contract=0xbad&orderId=${sampleInvoice.orderId}`,
             "http://localhost:3000"
           ),
-        /Alamat gateway V3/
+        /Alamat gateway pada QR/
       );
     });
 
-    it("Should still parse legacy V2 links and block draft /preview strings", () => {
-      const legacy = parseBorderPayPaymentLink(
-        `/pay?orderId=${sampleInvoice.orderId}&receiver=${sampleInvoice.receiver}&amount=25`,
-        "http://localhost:3000"
-      );
-      assert.ok(legacy.startsWith("/pay?orderId="));
+    it("Should build locked snapshot payment URLs and block draft /preview strings", () => {
+      const snapLink = buildLockedSnapshotPaymentLink({
+        origin: "https://borderpay.vercel.app",
+        orderId: sampleInvoice.orderId,
+        chainId: 11155111,
+        contractAddress: CONTRACT_ADDRESSES.CoinSwapPayment,
+        receiver: sampleInvoice.receiver,
+        tokenOut: CONTRACT_ADDRESSES.mUSD,
+        amount: "25.50",
+        deadline: sampleInvoice.deadline,
+        lq: "mUSD:25500000000000000000:50000000000000000:10000",
+        checksum: "abcdef0123456789",
+      });
+      const parsed = parseBorderPayPaymentLink(snapLink, "http://localhost:3000");
+      assert.ok(parsed.startsWith("/pay?orderId="));
+      assert.ok(parsed.includes("lq="));
 
-      assert.throws(() => parseBorderPayPaymentLink("https://borderpay.finance/preview"), /QR belum terdaftar/);
+      assert.throws(() => parseBorderPayPaymentLink("https://borderpay.finance/preview"), /QR belum diterbitkan/);
       assert.throws(() => parseBorderPayPaymentLink("https://example.com/other"), /bukan halaman pembayaran/);
     });
   });
